@@ -67,6 +67,27 @@ pub struct AiConfig {
     /// Expose order tools over MCP; each order still needs in-app confirmation.
     pub mcp_trading: bool,
     pub mcp_port: u16,
+    /// Providers pinned to the AI panel tab bar, each remembering its endpoint and model.
+    pub providers: Vec<ProviderProfile>,
+    /// Limits of the active model; auto-filled from the provider's model list.
+    pub limits: ModelLimits,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ProviderProfile {
+    pub provider: AiProvider,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub limits: ModelLimits,
+}
+
+/// Token limits of a model; 0 means unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ModelLimits {
+    pub context_tokens: u32,
+    pub max_output_tokens: u32,
 }
 
 impl Default for AiConfig {
@@ -104,7 +125,49 @@ impl AiConfig {
             mcp_enabled: false,
             mcp_trading: false,
             mcp_port: 47821,
+            providers: Vec::new(),
+            limits: ModelLimits::default(),
         }
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.providers.iter().any(|p| p.provider == self.provider)
+    }
+
+    pub fn set_pinned(&mut self, pinned: bool) {
+        self.providers.retain(|p| p.provider != self.provider);
+        if pinned {
+            self.providers.push(ProviderProfile {
+                provider: self.provider,
+                base_url: self.base_url.clone(),
+                model: self.model.clone(),
+                limits: self.limits,
+            });
+        }
+    }
+
+    /// Copies the active endpoint and model into its pinned profile, if any.
+    pub fn sync_profile(&mut self) {
+        if let Some(profile) = self
+            .providers
+            .iter_mut()
+            .find(|p| p.provider == self.provider)
+        {
+            profile.base_url = self.base_url.clone();
+            profile.model = self.model.clone();
+            profile.limits = self.limits;
+        }
+    }
+
+    /// Switches provider, restoring a pinned profile or falling back to the preset.
+    pub fn switch_provider(&mut self, provider: AiProvider) {
+        self.sync_profile();
+        let preset = Self::for_provider(provider);
+        let saved = self.providers.iter().find(|p| p.provider == provider);
+        self.base_url = saved.map_or(preset.base_url, |p| p.base_url.clone());
+        self.model = saved.map_or(preset.model, |p| p.model.clone());
+        self.limits = saved.map_or(preset.limits, |p| p.limits);
+        self.provider = provider;
     }
 }
 
@@ -140,6 +203,24 @@ mod tests {
         let config: AiConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(config, AiConfig::default());
         assert_eq!(config.timeout_secs, 180);
+    }
+
+    #[test]
+    fn pinned_providers_keep_their_own_model() {
+        let mut config = AiConfig {
+            model: "my-openai-model".to_string(),
+            ..AiConfig::default()
+        };
+        config.set_pinned(true);
+        config.switch_provider(AiProvider::Anthropic);
+        assert_eq!(config.model, "claude-sonnet-4-20250514");
+        config.model = "my-claude".to_string();
+        config.set_pinned(true);
+        config.switch_provider(AiProvider::OpenAi);
+        assert_eq!(config.model, "my-openai-model");
+        config.switch_provider(AiProvider::Anthropic);
+        assert_eq!(config.model, "my-claude");
+        assert_eq!(config.providers.len(), 2);
     }
 
     #[test]

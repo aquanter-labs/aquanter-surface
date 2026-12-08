@@ -1173,3 +1173,37 @@ pub fn thin_scroll_bar(
     }
     style
 }
+
+/// Bordered label/value cell shared by the AI and trading panels.
+pub fn stat_cell<'a, M: 'a>(
+    label: impl widget::text::IntoFragment<'a>,
+    value: impl Into<iced::Element<'a, M>>,
+) -> iced::Element<'a, M> {
+    widget::container(
+        widget::column![
+            widget::text(label)
+                .size(text_size::SMALL)
+                .style(secondary_text),
+            value.into(),
+        ]
+        .spacing(2),
+    )
+    .padding([6, 10])
+    .width(iced::Length::Fill)
+    .style(inspector_section)
+    .into()
+}
+
+/// Thin outlined chip, e.g. venue/mode tags and signal badges.
+pub fn chip(theme: &Theme, color: Color) -> Style {
+    Style {
+        text_color: Some(color),
+        background: Some(color.scale_alpha(0.12).into()),
+        border: Border {
+            width: 1.0,
+            color: color.scale_alpha(0.6),
+            radius: 3.0.into(),
+        },
+        ..modal_container(theme)
+    }
+}

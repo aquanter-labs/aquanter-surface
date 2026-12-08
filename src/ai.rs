@@ -1,4 +1,4 @@
-use data::config::ai::{AiConfig, AiProvider};
+use data::config::ai::{AiConfig, AiProvider, ModelLimits};
 use data::i18n::tr;
 use iced::{
     Alignment, Element, Length, Padding, Task,
@@ -11,7 +11,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fmt, io::ErrorKind, time::Duration};
 
-const PROMPT_VERSION: &str = "microstructure-v4";
+const PROMPT_VERSION: &str = "microstructure-v6";
+/// Assumed round-trip cost (taker fees both sides plus slippage), in percent of price.
+// ponytail: fixed assumption; read the account's commission rate if VIP tiers matter.
+const ROUND_TRIP_COST_PCT: f64 = 0.10;
+/// A first target closer than this cannot pay costs and still leave an edge.
+const MIN_TARGET_PCT: f64 = 2.0 * ROUND_TRIP_COST_PCT;
+/// Output budget when the model's limit is unknown; reasoning models spend part of it thinking.
+const DEFAULT_OUTPUT_TOKENS: u32 = 8_192;
 const ANALYSIS_HISTORY_PATH: &str = "ai/analysis-history.jsonl";
 const MAX_HISTORY_RECORDS: usize = 500;
 
@@ -134,6 +141,8 @@ pub struct MarketFeatures {
     pub best_ask: Option<f64>,
     pub spread_bps: Option<f64>,
     pub depth_imbalance: Option<f64>,
+    /// Average true range of the short window, in percent of the last close.
+    pub atr_pct: Option<f64>,
     pub vwap: Option<f64>,
     pub vwap_deviation_pct: Option<f64>,
     pub volume_profile_poc: Option<f64>,
@@ -201,6 +210,19 @@ impl MarketFeatures {
             .zip(last_close)
             .filter(|(vwap, _)| vwap.abs() > f64::EPSILON)
             .map(|(vwap, last)| (last / vwap - 1.0) * 100.0);
+        let atr_pct = last_close.filter(|last| *last > 0.0).and_then(|last| {
+            let ranges = short_bars
+                .windows(2)
+                .map(|pair| {
+                    let (prev, bar) = (&pair[0], &pair[1]);
+                    (bar.high - bar.low)
+                        .max((bar.high - prev.close).abs())
+                        .max((bar.low - prev.close).abs())
+                })
+                .collect::<Vec<_>>();
+            (!ranges.is_empty())
+                .then(|| ranges.iter().sum::<f64>() / ranges.len() as f64 / last * 100.0)
+        });
         let (mut support_levels, mut resistance_levels) = last_close.map_or_else(
             || (Vec::new(), Vec::new()),
             |last| local_levels(short_bars, depth, last),
@@ -219,6 +241,7 @@ impl MarketFeatures {
             best_ask,
             spread_bps,
             depth_imbalance,
+            atr_pct,
             vwap,
             vwap_deviation_pct,
             volume_profile_poc: None,
@@ -467,6 +490,68 @@ fn analysis_title(mode: AnalysisMode, action: TradeAction) -> String {
     }
 }
 
+/// Horizontal -100..+100 gauge with a marker at the net bull/bear score.
+fn bias_bar<'a>(net: f32, bear: &'static str, bull: &'static str) -> Element<'a, Message> {
+    // ponytail: FillPortion gives 1% resolution, plenty for a glance gauge.
+    let left = (net + 100.0).round().clamp(1.0, 199.0) as u16;
+    let track = |theme: &iced::Theme| container::Style {
+        background: Some(theme.extended_palette().background.weak.color.into()),
+        ..container::Style::default()
+    };
+    let marker = move |theme: &iced::Theme| {
+        let palette = theme.extended_palette();
+        container::Style {
+            background: Some(
+                if net > 0.0 {
+                    palette.success.base.color
+                } else if net < 0.0 {
+                    palette.danger.base.color
+                } else {
+                    palette.background.base.text
+                }
+                .into(),
+            ),
+            border: iced::Border::default().rounded(2),
+            ..container::Style::default()
+        }
+    };
+    let bar = |portion: u16| {
+        container(row![])
+            .height(4)
+            .width(Length::FillPortion(portion))
+            .style(track)
+    };
+    column![
+        row![
+            bar(left),
+            container(row![]).width(6).height(10).style(marker),
+            bar(200 - left),
+        ]
+        .align_y(Alignment::Center),
+        row![
+            text(format!("-100 {}", tr(bear)))
+                .size(crate::style::text_size::SMALL)
+                .style(muted),
+            iced::widget::space::horizontal(),
+            text("0").size(crate::style::text_size::SMALL).style(muted),
+            iced::widget::space::horizontal(),
+            text(format!("+100 {}", tr(bull)))
+                .size(crate::style::text_size::SMALL)
+                .style(muted),
+        ],
+    ]
+    .spacing(2)
+    .into()
+}
+
+fn limit_text(value: u32) -> String {
+    if value == 0 {
+        String::new()
+    } else {
+        value.to_string()
+    }
+}
+
 fn muted(theme: &iced::Theme) -> iced::widget::text::Style {
     iced::widget::text::Style {
         color: Some(theme.extended_palette().background.weak.text),
@@ -588,6 +673,33 @@ impl AnalysisResult {
             .retain(|price| price.is_finite() && *price > 0.0);
         self.support_levels.truncate(2);
         self.resistance_levels.truncate(2);
+    }
+
+    /// Downgrades a trade whose first target cannot pay round-trip costs to WAIT.
+    fn enforce_cost_floor(&mut self, reference_price: f64) {
+        let bias = match self.action {
+            TradeAction::Long => TradeBias::Long,
+            TradeAction::Short => TradeBias::Short,
+            TradeAction::Wait | TradeAction::Avoid => return,
+        };
+        let entry = match (self.entry_zone.low, self.entry_zone.high) {
+            (Some(low), Some(high)) => (low + high) / 2.0,
+            (Some(value), None) | (None, Some(value)) => value,
+            (None, None) => reference_price,
+        };
+        let Some(target) = self.targets.first().filter(|_| entry > 0.0) else {
+            return;
+        };
+        let move_pct = (target - entry).abs() / entry * 100.0;
+        if move_pct < MIN_TARGET_PCT {
+            self.action = TradeAction::Wait;
+            self.preferred_bias = bias;
+            self.execution_state = ExecutionState::NoEdge;
+            self.no_trade_reason = format!(
+                "First target is only {move_pct:.3}% from entry; below the {MIN_TARGET_PCT:.2}% \
+                 needed to cover ~{ROUND_TRIP_COST_PCT:.2}% round-trip fees and slippage."
+            );
+        }
     }
 }
 
@@ -817,10 +929,13 @@ impl MarketSnapshot {
 #[derive(Debug, Clone)]
 pub enum Message {
     ProviderChanged(AiProvider),
+    PinProviderChanged(bool),
     BaseUrlChanged(String),
     ModelChanged(String),
     FetchModels,
-    ModelsFetched(Result<Vec<String>, String>),
+    ModelsFetched(Result<ModelList, String>),
+    ContextTokensChanged(String),
+    MaxOutputTokensChanged(String),
     SourceChanged(ChartSource),
     ApiKeyChanged(String),
     SaveApiKey,
@@ -861,6 +976,9 @@ pub struct Agent {
     timeout_input: String,
     mcp_port_input: String,
     models: Vec<String>,
+    model_limits: std::collections::HashMap<String, ModelLimits>,
+    context_input: String,
+    output_input: String,
     sources: Vec<ChartSource>,
     selected_source: Option<uuid::Uuid>,
     analysis_source: Option<uuid::Uuid>,
@@ -904,6 +1022,9 @@ impl Agent {
             timeout_input: config.timeout_secs.to_string(),
             mcp_port_input: config.mcp_port.to_string(),
             models: Vec::new(),
+            model_limits: std::collections::HashMap::new(),
+            context_input: limit_text(config.limits.context_tokens),
+            output_input: limit_text(config.limits.max_output_tokens),
             sources: Vec::new(),
             selected_source: None,
             analysis_source: None,
@@ -932,6 +1053,30 @@ impl Agent {
             is_fetching_models: false,
             automatic_request: false,
         }
+    }
+
+    /// Uses the limits the provider reported for the selected model, if any.
+    fn apply_model_limits(&mut self) {
+        if let Some(limits) = self.model_limits.get(&self.config.model) {
+            self.config.limits = *limits;
+            self.sync_limit_inputs();
+        }
+    }
+
+    /// Tokens left for the user prompt, or `None` when the context window is unknown.
+    fn prompt_token_budget(&self) -> Option<usize> {
+        let context = self.config.limits.context_tokens as usize;
+        (context > 0).then(|| {
+            context
+                .saturating_sub(output_tokens(self.config.limits) as usize)
+                .saturating_sub(estimate_tokens(&system_prompt(self.mode)))
+                .saturating_sub(512)
+        })
+    }
+
+    fn sync_limit_inputs(&mut self) {
+        self.context_input = limit_text(self.config.limits.context_tokens);
+        self.output_input = limit_text(self.config.limits.max_output_tokens);
     }
 
     pub fn config(&self) -> &AiConfig {
@@ -1106,30 +1251,38 @@ impl Agent {
     ) -> Task<Message> {
         match message {
             Message::ProviderChanged(provider) => {
-                let short_bars = self.config.short_bars;
-                let long_bars = self.config.long_bars;
-                let timeout_secs = self.config.timeout_secs;
-                let (mcp_enabled, mcp_trading, mcp_port) = (
-                    self.config.mcp_enabled,
-                    self.config.mcp_trading,
-                    self.config.mcp_port,
-                );
-                self.config = AiConfig::for_provider(provider);
-                self.config.short_bars = short_bars;
-                self.config.long_bars = long_bars;
-                self.config.timeout_secs = timeout_secs;
-                self.config.mcp_enabled = mcp_enabled;
-                self.config.mcp_trading = mcp_trading;
-                self.config.mcp_port = mcp_port;
+                self.config.switch_provider(provider);
                 self.api_key = data::config::ai::load_api_key(&self.config).unwrap_or_default();
                 self.models.clear();
+                self.model_limits.clear();
+                self.sync_limit_inputs();
                 self.status = format!("Using {provider}. Refresh the snapshot before analysis.");
+                // Auto-fetch the model list (and its limits) when a key is already stored.
+                if !self.api_key.trim().is_empty() || provider == AiProvider::Custom {
+                    return self.update(Message::FetchModels, None);
+                }
             }
+            Message::PinProviderChanged(pinned) => self.config.set_pinned(pinned),
             Message::BaseUrlChanged(value) => {
                 self.config.base_url = value;
+                self.config.sync_profile();
                 self.models.clear();
             }
-            Message::ModelChanged(value) => self.config.model = value,
+            Message::ModelChanged(value) => {
+                self.config.model = value;
+                self.apply_model_limits();
+                self.config.sync_profile();
+            }
+            Message::ContextTokensChanged(value) => {
+                self.context_input = value.clone();
+                self.config.limits.context_tokens = value.trim().parse().unwrap_or(0);
+                self.config.sync_profile();
+            }
+            Message::MaxOutputTokensChanged(value) => {
+                self.output_input = value.clone();
+                self.config.limits.max_output_tokens = value.trim().parse().unwrap_or(0);
+                self.config.sync_profile();
+            }
             Message::FetchModels => {
                 if self.api_key.trim().is_empty() && self.config.provider != AiProvider::Custom {
                     self.status = tr("API key is required to fetch models.").to_string();
@@ -1150,9 +1303,12 @@ impl Agent {
             Message::ModelsFetched(result) => {
                 self.is_fetching_models = false;
                 match result {
-                    Ok(models) => {
+                    Ok((models, limits)) => {
                         self.status = format!("Fetched {} available models.", models.len());
                         self.models = models;
+                        self.model_limits = limits;
+                        self.apply_model_limits();
+                        self.config.sync_profile();
                     }
                     Err(error) => {
                         log::warn!("AI analysis failed: {error}");
@@ -1256,6 +1412,7 @@ impl Agent {
                     model: self.config.model.clone(),
                     api_key: self.api_key.clone(),
                     timeout_secs: self.config.timeout_secs,
+                    max_output_tokens: output_tokens(self.config.limits),
                     system_prompt: system_prompt(self.mode),
                     user_prompt: self.prompt.clone(),
                 };
@@ -1267,6 +1424,13 @@ impl Agent {
                     Ok(result) => match serde_json::from_str::<AnalysisResult>(&result) {
                         Ok(mut analysis) => {
                             analysis.normalize();
+                            if let Some(price) = self
+                                .snapshot
+                                .as_ref()
+                                .and_then(|snapshot| snapshot.primary.latest_price())
+                            {
+                                analysis.enforce_cost_floor(price);
+                            }
                             // Entry is scored on bars after the signal bar, so a window shorter
                             // than one bar (e.g. 120s on 10m) would mark every signal NoEntry.
                             if analysis.valid_for_seconds > 0
@@ -1403,14 +1567,22 @@ impl Agent {
                 {
                     log::warn!("Failed to save AI signal outcomes: {error}");
                 }
-                self.prompt = build_prompt(self.mode, &snapshot);
+                let (prompt, trimmed) =
+                    build_prompt_within(self.mode, &snapshot, self.prompt_token_budget());
+                self.prompt = prompt;
                 self.status = format!(
-                    "{} {} | {} bars + {} contexts | quality {:.0}%",
+                    "{} {} | {} bars + {} contexts | quality {:.0}% | ~{}k tokens{}",
                     snapshot.primary.venue,
                     snapshot.primary.symbol,
                     snapshot.primary.bars.len(),
                     snapshot.higher_timeframe_contexts.len(),
-                    snapshot.primary.data_quality * 100.0
+                    snapshot.primary.data_quality * 100.0,
+                    estimate_tokens(&self.prompt) / 1_000,
+                    if trimmed {
+                        " | oldest bars trimmed to fit the model context"
+                    } else {
+                        ""
+                    }
                 );
                 self.snapshot = Some(snapshot);
             }
@@ -1560,6 +1732,9 @@ impl Agent {
                     Message::ProviderChanged
                 )
                 .width(Length::Fill),
+                checkbox(self.config.is_pinned())
+                    .label(tr("Show in AI panel tab bar"))
+                    .on_toggle(Message::PinProviderChanged),
                 text_input(tr("Provider base URL"), &self.config.base_url)
                     .on_input(Message::BaseUrlChanged),
                 row![
@@ -1570,6 +1745,23 @@ impl Agent {
                 ]
                 .spacing(8),
                 model_selector,
+                row![
+                    column![
+                        text(tr("Context window (tokens)")),
+                        text_input(tr("Auto / unknown"), &self.context_input)
+                            .on_input(Message::ContextTokensChanged),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    column![
+                        text(tr("Max output tokens")),
+                        text_input(&DEFAULT_OUTPUT_TOKENS.to_string(), &self.output_input)
+                            .on_input(Message::MaxOutputTokensChanged),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                ]
+                .spacing(8),
                 row![
                     text_input("API key", &self.api_key)
                         .secure(true)
@@ -1613,6 +1805,7 @@ impl Agent {
         .placeholder(tr("No Kline/Footprint panes"))
         .width(Length::Fill);
         let controls = column![
+            self.provider_tabs(),
             row![
                 pick_list(AnalysisMode::ALL, Some(self.mode), Message::ModeChanged).width(104),
                 source_selector,
@@ -1625,6 +1818,7 @@ impl Agent {
             ]
             .spacing(4)
             .align_y(Alignment::Center),
+            self.market_strip(),
             text(&self.status),
         ]
         .spacing(10);
@@ -1801,12 +1995,103 @@ impl Agent {
                 .valid_for_seconds
                 .saturating_sub(at.elapsed().as_secs())
         });
-        let validity = if remaining == 0 {
+        let mut validity = if remaining == 0 {
             tr("Expired").to_string()
         } else {
             format!("{} {remaining}s", tr("Valid for"))
         };
+        if let Some(record) = self.history.last() {
+            validity = format!(
+                "{validity}  ·  {}  ·  {}ms",
+                record.model, record.latency_ms
+            );
+        }
         Self::analysis_details(analysis, validity, self.mode)
+    }
+
+    /// One tab per provider pinned in settings; hidden until two are pinned.
+    fn provider_tabs(&self) -> Element<'_, Message> {
+        if self.config.providers.len() < 2 {
+            return column![].into();
+        }
+        self.config
+            .providers
+            .iter()
+            .fold(row![].spacing(4), |tabs, profile| {
+                let provider = profile.provider;
+                let active = provider == self.config.provider;
+                let label = match provider {
+                    AiProvider::Custom => "Custom".to_string(),
+                    _ => provider.to_string(),
+                };
+                tabs.push(
+                    button(text(label).size(crate::style::text_size::SMALL))
+                        .on_press_maybe(
+                            (!active && !self.is_loading)
+                                .then_some(Message::ProviderChanged(provider)),
+                        )
+                        .style(move |theme, status| {
+                            crate::style::button::transparent(theme, status, active)
+                        }),
+                )
+            })
+            .wrap()
+            .into()
+    }
+
+    /// Mark / recent delta / book skew / spread of the current snapshot.
+    fn market_strip(&self) -> Element<'_, Message> {
+        let Some(primary) = self.snapshot.as_ref().map(|bundle| &bundle.primary) else {
+            return column![].into();
+        };
+        let features = &primary.features;
+        let signed = |value: Option<f64>, text_value: String| {
+            text(text_value).style(move |theme: &iced::Theme| {
+                let palette = theme.extended_palette();
+                iced::widget::text::Style {
+                    color: Some(match value {
+                        Some(v) if v > 0.0 => palette.success.base.color,
+                        Some(v) if v < 0.0 => palette.danger.base.color,
+                        _ => palette.background.base.text,
+                    }),
+                }
+            })
+        };
+        let dash = || "--".to_string();
+        row![
+            crate::style::stat_cell(
+                tr("Mark"),
+                text(primary.latest_price().map_or_else(dash, price))
+            ),
+            crate::style::stat_cell(
+                tr("Recent delta"),
+                signed(
+                    features.recent_delta,
+                    features
+                        .recent_delta
+                        .map_or_else(dash, |v| format!("{v:+.1}"))
+                )
+            ),
+            crate::style::stat_cell(
+                tr("Book skew"),
+                signed(
+                    features.depth_imbalance,
+                    features
+                        .depth_imbalance
+                        .map_or_else(dash, |v| format!("{:+.0}%", v * 100.0))
+                )
+            ),
+            crate::style::stat_cell(
+                tr("Spread"),
+                text(
+                    features
+                        .spread_bps
+                        .map_or_else(dash, |v| format!("{v:.1} bps"))
+                )
+            ),
+        ]
+        .spacing(4)
+        .into()
     }
 
     fn analysis_details(
@@ -1818,21 +2103,29 @@ impl Agent {
         let action = analysis.action;
         let mut body = column![].spacing(10).width(Length::Fill);
 
+        let action_color = move |theme: &iced::Theme| {
+            let palette = theme.extended_palette();
+            match action {
+                TradeAction::Long => palette.success.base.color,
+                TradeAction::Short => palette.danger.base.color,
+                TradeAction::Wait => palette.warning.base.color,
+                TradeAction::Avoid => palette.background.weak.text,
+            }
+        };
+        let net = (analysis.bullish_score - analysis.bearish_score).clamp(-100.0, 100.0);
         body = body.push(
             row![
-                text(analysis_title(mode, action))
-                    .size(crate::style::text_size::TITLE)
+                container(text(analysis_title(mode, action)).size(crate::style::text_size::BODY))
+                    .padding([2, 8])
                     .style(move |theme: &iced::Theme| {
-                        let palette = theme.extended_palette();
-                        iced::widget::text::Style {
-                            color: Some(match action {
-                                TradeAction::Long => palette.success.base.color,
-                                TradeAction::Short => palette.danger.base.color,
-                                TradeAction::Wait => palette.warning.base.color,
-                                TradeAction::Avoid => palette.background.weak.text,
-                            }),
-                        }
+                        crate::style::chip(theme, action_color(theme))
                     }),
+                text(format!("{net:+.0}"))
+                    .size(crate::style::text_size::TITLE)
+                    .style(move |theme: &iced::Theme| iced::widget::text::Style {
+                        color: Some(action_color(theme)),
+                    }),
+                text("/ 100").style(muted),
                 iced::widget::space::horizontal(),
                 text(format!(
                     "{} {:.0}%  ·  {validity}",
@@ -1845,6 +2138,7 @@ impl Agent {
                 ))
                 .style(muted),
             ]
+            .spacing(8)
             .align_y(Alignment::Center),
         );
 
@@ -1869,6 +2163,7 @@ impl Agent {
             );
         }
         body = body.push(text(status).style(muted));
+        body = body.push(bias_bar(net, bear, bull));
 
         if !analysis.decision_summary.is_empty() {
             body = body.push(text(analysis.decision_summary.clone()));
@@ -1912,17 +2207,25 @@ impl Agent {
             .filter_map(|(label, value)| Some((label, value?)))
             .collect::<Vec<_>>();
             if !plan.is_empty() {
-                let mut fields = column![section_title("Trade plan")].spacing(4);
+                let mut cells = row![].spacing(4);
                 for (label, value) in plan {
-                    fields = fields.push(
-                        row![
-                            text(tr(label)).width(Length::Fixed(72.0)).style(muted),
-                            text(value)
-                        ]
-                        .spacing(8),
-                    );
+                    cells = cells.push(crate::style::stat_cell(
+                        tr(label),
+                        text(value).style(move |theme: &iced::Theme| {
+                            let palette = theme.extended_palette();
+                            iced::widget::text::Style {
+                                color: match label {
+                                    "Targets" => Some(palette.success.base.color),
+                                    "Stop" => Some(palette.danger.base.color),
+                                    _ => None,
+                                },
+                            }
+                        }),
+                    ));
                 }
-                body = body.push(rule::horizontal(1)).push(fields);
+                body = body
+                    .push(rule::horizontal(1))
+                    .push(column![section_title("Trade plan"), cells].spacing(4));
             }
         }
 
@@ -2367,8 +2670,150 @@ fn filter_label(value: &str, all: &'static str) -> String {
     if value == all { tr(all) } else { value }.to_string()
 }
 
+fn output_tokens(limits: ModelLimits) -> u32 {
+    // ponytail: capped so huge advertised limits don't trip non-streaming request caps.
+    match limits.max_output_tokens {
+        0 => DEFAULT_OUTPUT_TOKENS,
+        max => max.min(16_384),
+    }
+}
+
+/// ponytail: ~3 chars per token for numeric JSON; a real tokenizer is provider-specific.
+fn estimate_tokens(text: &str) -> usize {
+    text.len() / 3
+}
+
+/// Builds the prompt, dropping the oldest bars (then higher-timeframe contexts) until it
+/// fits `token_budget`. Returns whether anything was dropped.
+fn build_prompt_within(
+    mode: AnalysisMode,
+    snapshot: &AnalysisBundle,
+    token_budget: Option<usize>,
+) -> (String, bool) {
+    let mut prompt = build_prompt(mode, snapshot);
+    let Some(budget) = token_budget else {
+        return (prompt, false);
+    };
+    let mut bundle = snapshot.clone();
+    let mut trimmed = false;
+    while estimate_tokens(&prompt) > budget && shrink_bundle(&mut bundle) {
+        trimmed = true;
+        prompt = build_prompt(mode, &bundle);
+    }
+    (prompt, trimmed)
+}
+
+fn shrink_bundle(bundle: &mut AnalysisBundle) -> bool {
+    let mut changed = false;
+    for snapshot in
+        std::iter::once(&mut bundle.primary).chain(bundle.higher_timeframe_contexts.iter_mut())
+    {
+        let drop = (snapshot.bars.len() / 4).min(snapshot.bars.len().saturating_sub(20));
+        if drop > 0 {
+            snapshot.bars.drain(..drop);
+            // CVD is relative to the first supplied bar.
+            populate_relative_cvd(&mut snapshot.bars);
+            changed = true;
+        }
+    }
+    changed || bundle.higher_timeframe_contexts.pop().is_some()
+}
+
+const BAR_COLUMNS: [&str; 11] = [
+    "time_ms",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "buy_volume",
+    "sell_volume",
+    "delta",
+    "cvd",
+    "open_interest",
+];
+
+/// Columnar bars and depth with 7 significant digits: far fewer tokens than the plain
+/// serde form, which repeats every key and prints float noise.
+fn prompt_snapshot(snapshot: &MarketSnapshot) -> Value {
+    let side = |name: &str| {
+        snapshot
+            .depth
+            .iter()
+            .filter(|level| level.side == name)
+            .map(|level| json!([level.price, level.quantity]))
+            .collect::<Vec<_>>()
+    };
+    let bars = snapshot
+        .bars
+        .iter()
+        .map(|bar| {
+            json!([
+                bar.time_ms,
+                bar.open,
+                bar.high,
+                bar.low,
+                bar.close,
+                bar.volume,
+                bar.buy_volume,
+                bar.sell_volume,
+                bar.delta,
+                bar.cvd,
+                bar.open_interest,
+            ])
+        })
+        .collect::<Vec<_>>();
+    let mut value = json!({
+        "symbol": snapshot.symbol,
+        "venue": snapshot.venue,
+        "market": snapshot.market,
+        "basis": snapshot.basis,
+        "timeframe_ms": snapshot.timeframe_ms,
+        "latest_market_time_ms": snapshot.latest_market_time_ms,
+        "data_age_ms": snapshot.data_age_ms,
+        "data_quality": snapshot.data_quality,
+        "missing_data": snapshot.missing_data,
+        "bar_columns": BAR_COLUMNS,
+        "bars": bars,
+        "depth": {"bids": side("bid"), "asks": side("ask")},
+        "liquidations": snapshot.liquidations,
+        "features": snapshot.features,
+    });
+    round_floats(&mut value);
+    value
+}
+
+fn round_floats(value: &mut Value) {
+    match value {
+        Value::Number(number) if number.is_f64() => {
+            if let Some(rounded) = number
+                .as_f64()
+                .and_then(|v| format!("{v:.6e}").parse::<f64>().ok())
+                .and_then(serde_json::Number::from_f64)
+            {
+                *number = rounded;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(round_floats),
+        Value::Object(map) => map.values_mut().for_each(round_floats),
+        _ => {}
+    }
+}
+
+/// Token-lean form of a bundle, shared by the prompt and the MCP snapshot tool.
+pub fn compact_bundle(bundle: &AnalysisBundle) -> Value {
+    json!({
+        "primary": prompt_snapshot(&bundle.primary),
+        "higher_timeframe_contexts": bundle
+            .higher_timeframe_contexts
+            .iter()
+            .map(prompt_snapshot)
+            .collect::<Vec<_>>(),
+    })
+}
+
 pub fn build_prompt(mode: AnalysisMode, snapshot: &AnalysisBundle) -> String {
-    let snapshot_json = serde_json::to_string(snapshot).unwrap_or_else(|_| "{}".to_string());
+    let snapshot_json = compact_bundle(snapshot).to_string();
     let mode_task = match mode {
         AnalysisMode::NextCandle => format!(
             "Predict whether the immediately next {} candle closes above or below its own open. \
@@ -2388,11 +2833,13 @@ pub fn build_prompt(mode: AnalysisMode, snapshot: &AnalysisBundle) -> String {
         "Prompt version: {PROMPT_VERSION}\nAnalysis mode: {mode}\n\
          Task: {mode_task}\n\
          Analyze only the supplied snapshot. Treat missing fields as unavailable, not zero. \
-         Give extra weight to fresh order flow for Scalping, but use the longer series to avoid \
+         Weight the inputs as the mode instructions say, and use the longer series to avoid \
          trading directly into higher-timeframe structure. The primary snapshot is the execution \
-         timeframe; higher_timeframe_contexts are directional context only. Each bar includes \
-         OHLC, volume, buy/sell volume, Delta, relative CVD and OI when available. CVD starts at \
-         zero before the first supplied bar. Depth, liquidations and deterministic features are \
+         timeframe; higher_timeframe_contexts are directional context only. Bars are oldest \
+         first, one array per bar with fields named by bar_columns: open time (UTC ms), OHLC, \
+         volume, buy/sell volume, Delta, relative CVD and OI; null means unavailable. CVD starts \
+         at zero before the first supplied bar. depth.bids and depth.asks are [price, quantity] \
+         pairs from the top of book outward. Liquidations and deterministic features are \
          supplied separately. Deterministic support/resistance values are candidates, not facts; \
          reject nearby book noise and rank only levels confirmed by multiple independent inputs. \
          Return JSON only.\n\
@@ -2421,7 +2868,7 @@ fn system_prompt_for(mode: AnalysisMode) -> String {
 Decision policy:
 1. Classify regime, then score the best LONG and SHORT setup independently from 0 to 100 using only available evidence. Missing optional OI, depth, liquidation, or order-flow fields reduce confidence but must not by themselves veto a setup or force WAIT.
 2. Return LONG or SHORT when one side scores at least 55 and leads the other by at least 10 points. A conditional setup is valid: use execution_state TRIGGER_PENDING until its stated trigger occurs. Use READY only when the entry trigger is already present.
-3. Reward-to-risk of 1.5 is preferred, not a hard gate. Use structure-derived entry, stop and targets, report the actual ratio, and reject only plans with no positive net asymmetry after likely fees and slippage.
+3. Costs are a hard gate. Assume a round-trip cost of {cost}% of price (taker fees on both sides plus slippage). The first target must be at least {min_target}% from the entry midpoint, and the stop must sit beyond the invalidating structure and at least the mode's minimum ATR multiple (features.atr_pct) from entry. If structure cannot satisfy both, return WAIT with a no_trade_reason saying the move does not cover costs. Reward-to-risk of 1.5 after costs is preferred; report the actual ratio net of costs.
 4. WAIT is an active conclusion, not the default. Use it only when both scores are below 55 or differ by less than 10, and set execution_state to NO_EDGE. Provide preferred_bias, the exact no_trade_reason, trigger_conditions that would activate a trade, and a conditional execution guide.
 5. Use AVOID with execution_state UNAVAILABLE only for unusable/stale data or abnormal market conditions where analysis itself is unreliable.
 6. Never turn ordinary adjacent order-book quotes into support/resistance. Return at most four key_levels, strongest first, only when supported by swing structure, VWAP/POC, repeated reaction, exceptional liquidity concentration, order flow, or higher-timeframe confluence. Strength is evidence quality from 0 to 100.
@@ -2430,7 +2877,35 @@ Decision policy:
 Return exactly one JSON object with this shape:
 {"action":"LONG|SHORT|WAIT|AVOID","preferred_bias":"LONG|SHORT|NEUTRAL","execution_state":"READY|TRIGGER_PENDING|NO_EDGE|UNAVAILABLE","bullish_score":0,"bearish_score":0,"decision_summary":"string","setup":"string","market_regime":"string","confidence":0,"valid_for_seconds":0,"entry_zone":{"low":null,"high":null},"stop_loss":null,"targets":[],"risk_reward":null,"key_levels":[{"price":0,"role":"SUPPORT|RESISTANCE|PIVOT","strength":0,"reason":"string"}],"support_levels":[],"resistance_levels":[],"no_trade_reason":"string","trigger_conditions":[],"execution_steps":[],"bullish_evidence":[],"bearish_evidence":[],"invalidation":[],"risks":[],"data_quality_notes":[],"recheck_conditions":[]}
 
-Confidence is evidence quality from 0 to 100, not win probability. Price levels must be numeric and derived from the snapshot. support_levels and resistance_levels are compatibility summaries of key_levels and must also be strongest-first with no more than two values each. For scalping, explicitly consider spread, depth imbalance, Delta/CVD behavior, OI change, liquidation pressure, nearby high-confluence structure and higher-timeframe conflict."#;
+Confidence is evidence quality from 0 to 100, not win probability. Price levels must be numeric and derived from the snapshot. support_levels and resistance_levels are compatibility summaries of key_levels and must also be strongest-first with no more than two values each. "#
+        .replace("{cost}", &format!("{ROUND_TRIP_COST_PCT:.2}"))
+        .replace("{min_target}", &format!("{MIN_TARGET_PCT:.2}"));
+    let focus = match mode {
+        AnalysisMode::Scalping => {
+            "Mode: Scalping. Horizon: minutes up to about an hour. Weight fresh order flow most: \
+             spread, depth imbalance, Delta/CVD behavior and divergence, OI change and liquidation \
+             pressure, then nearby high-confluence structure. Do not trade into higher-timeframe \
+             structure. Minimum stop: 1x atr_pct. valid_for_seconds should cover 3-10 primary bars. \
+             Do not chase: if price has already left the entry zone, use TRIGGER_PENDING with a \
+             pullback or confirmation trigger."
+        }
+        AnalysisMode::Intraday => {
+            "Mode: Intraday. Horizon: several hours within the session. Structure first: swing \
+             highs/lows, VWAP, POC and higher-timeframe levels define entry, stop and targets; \
+             order flow and the book only confirm timing. Minimum stop: 1.5x atr_pct, beyond the \
+             swing that invalidates the idea. Targets at the next meaningful structure level. \
+             valid_for_seconds should cover 4-12 primary bars."
+        }
+        AnalysisMode::Swing => {
+            "Mode: Swing. Horizon: one to several days. Higher-timeframe trend and structure \
+             dominate; use the primary timeframe only for entry timing and ignore spread, single \
+             book levels and short-lived Delta noise. Trade with the higher-timeframe trend unless \
+             a higher-timeframe reversal is evidenced. Minimum stop: 2x atr_pct, beyond \
+             higher-timeframe invalidation. valid_for_seconds may cover many primary bars."
+        }
+        AnalysisMode::NextCandle => "",
+    };
+    let base = format!("{base}\n\n{focus}");
     if mode == AnalysisMode::NextCandle {
         format!(
             "{base}\n\nNext-candle override: predict one binary direction for the immediately next \
@@ -2440,7 +2915,7 @@ Confidence is evidence quality from 0 to 100, not win probability. Price levels 
              data is unusable. Confidence remains evidence quality, not a calibrated probability."
         )
     } else {
-        base.to_string()
+        base
     }
 }
 
@@ -2452,6 +2927,7 @@ struct ProviderRequest {
     model: String,
     api_key: String,
     timeout_secs: u16,
+    max_output_tokens: u32,
     system_prompt: String,
     user_prompt: String,
 }
@@ -2508,7 +2984,7 @@ async fn fetch_models(
     base_url: String,
     api_key: String,
     timeout_secs: u16,
-) -> Result<Vec<String>, String> {
+) -> Result<ModelList, String> {
     let base_url = provider_base_url(&base_url);
     let endpoint = match provider {
         AiProvider::Anthropic => format!("{base_url}/models?limit=1000"),
@@ -2536,8 +3012,56 @@ async fn fetch_models(
     if models.is_empty() {
         Err("The provider returned no selectable models.".to_string())
     } else {
-        Ok(models)
+        Ok((models, parse_model_limits(&value)))
     }
+}
+
+type ModelList = (Vec<String>, std::collections::HashMap<String, ModelLimits>);
+
+/// Context/output limits from model list metadata. Field names differ per provider:
+/// OpenRouter `context_length` + `top_provider.max_completion_tokens`, Groq
+/// `context_window`, Mistral `max_context_length`, Gemini `inputTokenLimit`/`outputTokenLimit`,
+/// Anthropic `max_input_tokens`/`max_tokens`. OpenAI, DeepSeek and xAI return none.
+fn parse_model_limits(value: &Value) -> std::collections::HashMap<String, ModelLimits> {
+    let first = |entry: &Value, keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| entry.pointer(key).and_then(Value::as_u64))
+            .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX))
+    };
+    value
+        .get("data")
+        .or_else(|| value.get("models"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.get("id").or_else(|| entry.get("name"))?.as_str()?;
+            let limits = ModelLimits {
+                context_tokens: first(
+                    entry,
+                    &[
+                        "/context_length",
+                        "/context_window",
+                        "/max_context_length",
+                        "/inputTokenLimit",
+                        "/max_input_tokens",
+                    ],
+                ),
+                max_output_tokens: first(
+                    entry,
+                    &[
+                        "/top_provider/max_completion_tokens",
+                        "/max_completion_tokens",
+                        "/outputTokenLimit",
+                        "/max_output_tokens",
+                        "/max_tokens",
+                    ],
+                ),
+            };
+            (limits != ModelLimits::default())
+                .then(|| (id.strip_prefix("models/").unwrap_or(id).to_string(), limits))
+        })
+        .collect()
 }
 
 fn provider_base_url(base_url: &str) -> String {
@@ -2596,10 +3120,14 @@ fn openai_request_body(request: &ProviderRequest) -> Value {
         || model.starts_with("o3")
         || model.starts_with("o4")
     {
-        body["max_completion_tokens"] = json!(3000);
+        body["max_completion_tokens"] = json!(request.max_output_tokens);
     } else {
-        body["max_tokens"] = json!(3000);
+        body["max_tokens"] = json!(request.max_output_tokens);
         body["temperature"] = json!(0.2);
+    }
+    // Custom servers may not implement JSON mode; the repair pass covers them.
+    if request.provider != AiProvider::Custom {
+        body["response_format"] = json!({"type": "json_object"});
     }
     body
 }
@@ -2658,7 +3186,7 @@ async fn call_anthropic_raw(request: ProviderRequest) -> Result<String, String> 
         .header("anthropic-version", "2023-06-01")
         .json(&json!({
             "model": request.model,
-            "max_tokens": 3000,
+            "max_tokens": request.max_output_tokens,
             "temperature": 0.2,
             "system": request.system_prompt,
             "messages": [{"role": "user", "content": request.user_prompt}]
@@ -2684,7 +3212,7 @@ async fn call_gemini_raw(request: ProviderRequest) -> Result<String, String> {
             "contents": [{"role": "user", "parts": [{"text": request.user_prompt}]}],
             "generationConfig": {
                 "temperature": 0.2,
-                "maxOutputTokens": 3000,
+                "maxOutputTokens": request.max_output_tokens,
                 "responseMimeType": "application/json"
             }
         }))
@@ -3099,6 +3627,139 @@ mod tests {
         }
     }
 
+    fn snapshot_with_bars(count: usize) -> MarketSnapshot {
+        let mut bars = (0..count)
+            .map(|i| {
+                let price = 60_424.5 + i as f64 * 1.37;
+                MarketBar {
+                    time_ms: 1_796_611_666_646 + i as u64 * 60_000,
+                    open: price,
+                    high: price + 12.3,
+                    low: price - 9.8,
+                    close: price + 3.1,
+                    volume: 123.456_789_123,
+                    buy_volume: Some(61.234_567_89),
+                    sell_volume: Some(62.222_222_22),
+                    delta: Some(-0.987_654_32),
+                    cvd: None,
+                    open_interest: Some(91_234.567_891),
+                }
+            })
+            .collect::<Vec<_>>();
+        populate_relative_cvd(&mut bars);
+        MarketSnapshot {
+            bars,
+            ..sample_snapshot()
+        }
+    }
+
+    #[test]
+    fn prompt_bars_are_columnar_and_rounded() {
+        let bundle = AnalysisBundle {
+            primary: snapshot_with_bars(120),
+            higher_timeframe_contexts: vec![snapshot_with_bars(60); 3],
+        };
+        let prompt = build_prompt(AnalysisMode::Scalping, &bundle);
+        let plain = serde_json::to_string(&bundle).unwrap();
+        assert!(prompt.contains("\"bar_columns\""));
+        assert!(!prompt.contains("60421.549999999996"));
+        assert!(prompt.contains("60421.55"));
+        assert!(
+            prompt.len() * 2 < plain.len(),
+            "{} vs {}",
+            prompt.len(),
+            plain.len()
+        );
+    }
+
+    #[test]
+    fn prompt_is_trimmed_to_the_token_budget() {
+        let bundle = AnalysisBundle {
+            primary: snapshot_with_bars(500),
+            higher_timeframe_contexts: vec![snapshot_with_bars(60); 3],
+        };
+        let (full, trimmed) = build_prompt_within(AnalysisMode::Scalping, &bundle, None);
+        assert!(!trimmed);
+        let budget = estimate_tokens(&full) / 3;
+        let (small, trimmed) = build_prompt_within(AnalysisMode::Scalping, &bundle, Some(budget));
+        assert!(trimmed);
+        assert!(estimate_tokens(&small) <= budget);
+        // Relative CVD restarts at the first kept bar.
+        let value: Value =
+            serde_json::from_str(&small[small.find("Market snapshots:\n").unwrap() + 18..])
+                .unwrap();
+        let first_bar = &value["primary"]["bars"][0];
+        assert_eq!(first_bar[9], first_bar[8]);
+    }
+
+    #[test]
+    fn model_limits_are_read_from_model_lists() {
+        let limits = parse_model_limits(&json!({"data": [
+            {"id": "x/y", "context_length": 131072, "top_provider": {"max_completion_tokens": 8192}},
+            {"id": "groq-model", "context_window": 32768},
+            {"id": "bare"}
+        ]}));
+        assert_eq!(
+            limits["x/y"],
+            ModelLimits {
+                context_tokens: 131_072,
+                max_output_tokens: 8_192
+            }
+        );
+        assert_eq!(limits["groq-model"].context_tokens, 32_768);
+        assert!(!limits.contains_key("bare"));
+        let gemini = parse_model_limits(&json!({"models": [
+            {"name": "models/gemini-2.5-flash", "inputTokenLimit": 1048576, "outputTokenLimit": 65536}
+        ]}));
+        assert_eq!(gemini["gemini-2.5-flash"].max_output_tokens, 65_536);
+        assert_eq!(output_tokens(gemini["gemini-2.5-flash"]), 16_384);
+        assert_eq!(output_tokens(ModelLimits::default()), DEFAULT_OUTPUT_TOKENS);
+    }
+
+    #[test]
+    fn trades_whose_target_cannot_pay_costs_become_wait() {
+        let mut tiny: AnalysisResult = serde_json::from_str(
+            r#"{"action":"LONG","entry_zone":{"low":60000.0,"high":60000.0},"stop_loss":59980.0,"targets":[60020.0]}"#,
+        )
+        .unwrap();
+        tiny.enforce_cost_floor(60_000.0);
+        assert_eq!(tiny.action, TradeAction::Wait);
+        assert_eq!(tiny.preferred_bias, TradeBias::Long);
+        assert!(tiny.no_trade_reason.contains("round-trip"));
+
+        let mut viable: AnalysisResult =
+            serde_json::from_str(r#"{"action":"SHORT","stop_loss":60100.0,"targets":[59850.0]}"#)
+                .unwrap();
+        viable.enforce_cost_floor(60_000.0);
+        assert_eq!(viable.action, TradeAction::Short);
+    }
+
+    #[test]
+    fn each_mode_has_its_own_focus_and_cost_rules() {
+        let scalping = system_prompt_for(AnalysisMode::Scalping);
+        let intraday = system_prompt_for(AnalysisMode::Intraday);
+        let swing = system_prompt_for(AnalysisMode::Swing);
+        assert!(scalping.contains("Mode: Scalping") && scalping.contains("1x atr_pct"));
+        assert!(intraday.contains("Mode: Intraday") && !intraday.contains("Mode: Scalping"));
+        assert!(swing.contains("Mode: Swing") && swing.contains("2x atr_pct"));
+        assert!(scalping.contains("round-trip cost of 0.10%"));
+        assert!(scalping.contains("at least 0.20%"));
+        assert!(!scalping.contains("{cost}"));
+        let next = system_prompt_for(AnalysisMode::NextCandle);
+        assert!(next.contains("Next-candle override") && !next.contains("Mode: Scalping"));
+    }
+
+    #[test]
+    fn atr_is_reported_in_percent_of_price() {
+        let bars = snapshot_with_bars(40).bars;
+        let atr = MarketFeatures::calculate(&bars, &[], 30).atr_pct.unwrap();
+        // 22.1 range on ~60.5k.
+        assert!(
+            (atr - 22.1 / bars.last().unwrap().close * 100.0).abs() < 1e-6,
+            "{atr}"
+        );
+    }
+
     #[test]
     fn prompt_is_versioned_and_contains_snapshot_quality() {
         let primary = sample_snapshot();
@@ -3478,6 +4139,7 @@ Do not trade yet."#;
             timeout_secs: 180,
             system_prompt: String::new(),
             user_prompt: String::new(),
+            max_output_tokens: 3000,
         };
         let gpt5 = openai_request_body(&request("gpt-5"));
         assert_eq!(gpt5["max_completion_tokens"], 3000);

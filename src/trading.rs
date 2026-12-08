@@ -2651,6 +2651,33 @@ impl Trader {
                 .map(|value| format!("API {value} ms"))
                 .unwrap_or_else(|| "API -- ms".to_string())
         };
+        let live = !self.is_simulation() && !self.config.testnet;
+        let mode_label = if self.is_simulation() {
+            tr("SIMULATION")
+        } else if live {
+            tr("LIVE")
+        } else {
+            tr("TESTNET")
+        };
+        let equity = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .balances
+                    .iter()
+                    .find(|balance| balance.asset == "USDT")
+            })
+            .map_or_else(
+                || "--".to_string(),
+                |balance| {
+                    format!(
+                        "{} {:.2}",
+                        tr("Equity"),
+                        balance.wallet + balance.unrealized_pnl
+                    )
+                },
+            );
         let panel_header = row![
             column![
                 text(format!(
@@ -2664,8 +2691,73 @@ impl Trader {
                 text(format!("{connection} | {latency}")).size(crate::style::text_size::SMALL),
             ]
             .width(Length::Fill),
+            container(text(mode_label).size(crate::style::text_size::SMALL))
+                .padding([2, 6])
+                .style(move |theme: &iced::Theme| {
+                    let palette = theme.extended_palette();
+                    crate::style::chip(
+                        theme,
+                        if live {
+                            palette.danger.base.color
+                        } else {
+                            palette.background.weak.text
+                        },
+                    )
+                }),
+            text(equity).size(crate::style::text_size::SECTION),
         ]
+        .spacing(10)
         .align_y(Alignment::Center);
+
+        let quote_strip: Element<'_, Message> = {
+            let bid = selected_chart.as_ref().and_then(|source| source.best_bid);
+            let ask = selected_chart.as_ref().and_then(|source| source.best_ask);
+            let dash = || "--".to_string();
+            let colored = |value: Option<f64>, buy: bool| {
+                text(value.map_or_else(dash, format_decimal)).style(move |theme: &iced::Theme| {
+                    let palette = theme.extended_palette();
+                    iced::widget::text::Style {
+                        color: Some(if buy {
+                            palette.success.base.color
+                        } else {
+                            palette.danger.base.color
+                        }),
+                    }
+                })
+            };
+            row![
+                crate::style::stat_cell(tr("Best bid"), colored(bid, true)),
+                crate::style::stat_cell(
+                    tr("Spread"),
+                    text(
+                        bid.zip(ask)
+                            .map_or_else(dash, |(bid, ask)| format_decimal(ask - bid))
+                    )
+                ),
+                crate::style::stat_cell(tr("Best ask"), colored(ask, false)),
+            ]
+            .spacing(4)
+            .into()
+        };
+        let preset_row =
+            |values: &[u8], current: Option<u8>, suffix: &str, message: &dyn Fn(u8) -> Message| {
+                values.iter().fold(row![].spacing(4), |row, &value| {
+                    let active = current == Some(value);
+                    row.push(
+                        button(
+                            text(format!("{value}{suffix}"))
+                                .size(crate::style::text_size::SMALL)
+                                .align_x(Alignment::Center)
+                                .width(Length::Fill),
+                        )
+                        .on_press(message(value))
+                        .style(move |theme, status| {
+                            crate::style::button::transparent(theme, status, active)
+                        })
+                        .width(Length::Fill),
+                    )
+                })
+            };
 
         let [open_action, close_action] = trade_actions(self.position_side);
 
@@ -2764,6 +2856,12 @@ impl Trader {
                 &self.leverage,
                 Message::LeverageChanged,
             ),
+            preset_row(
+                &[5, 10, 20, 50],
+                self.leverage.parse().ok(),
+                "×",
+                &|value| Message::LeverageChanged(value.to_string()),
+            ),
             row![
                 text(format!(
                     "Balance allocation {}%",
@@ -2779,6 +2877,12 @@ impl Trader {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            preset_row(
+                &[10, 25, 50, 100],
+                Some(self.config.allocation_percent),
+                "%",
+                &Message::AllocationChanged,
+            ),
             text(self.risk_preview())
                 .size(crate::style::text_size::SMALL)
                 .width(Length::Fill),
@@ -2924,6 +3028,7 @@ impl Trader {
                     panel_header,
                     tabs,
                     account_header,
+                    quote_strip,
                     order_ticket,
                     confirmation,
                     text(&self.status).size(crate::style::text_size::SMALL),

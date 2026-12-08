@@ -219,7 +219,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_chart_snapshot",
-            "description": "Market snapshot of one chart: recent bars with order flow (delta, buy/sell volume), order-book depth, liquidations, open interest and derived features, plus higher-timeframe context from other charts of the same symbol.",
+            "description": "Market snapshot of one chart: recent bars with order flow (delta, buy/sell volume), order-book depth, liquidations, open interest and derived features, plus higher-timeframe context from other charts of the same symbol. Bars are columnar: each row's fields are named by bar_columns; depth sides are [price, quantity] pairs.",
             "inputSchema": { "type": "object", "properties": { "pane_id": pane } }
         },
         {
@@ -342,8 +342,7 @@ pub fn handle(
                 false,
             ) {
                 None => Err("No Kline chart in the active layout.".to_string()),
-                Some(bundle) => bundle
-                    .and_then(|bundle| serde_json::to_value(bundle).map_err(|e| e.to_string())),
+                Some(bundle) => bundle.map(|bundle| crate::ai::compact_bundle(&bundle)),
             }
         }),
         "switch_symbol" => return switch_symbol(app, args),
