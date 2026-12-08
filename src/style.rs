@@ -9,6 +9,8 @@ use iced::{Border, Color, Font, Renderer, Shadow, Theme, widget};
 
 pub const ICONS_BYTES: &[u8] = include_bytes!(".././assets/fonts/icons.ttf");
 pub const ICONS_FONT: Font = Font::with_name("icons");
+pub const LUCIDE_BYTES: &[u8] = iced_lucide::FONT_BYTES;
+pub const LUCIDE_FONT: Font = Font::with_name("lucide");
 
 pub const AZERET_MONO_BYTES: &[u8] = include_bytes!("../assets/fonts/AzeretMono-Regular.ttf");
 pub const AZERET_MONO: Font = Font {
@@ -130,6 +132,36 @@ pub fn icon_text<'a>(icon: Icon, size: u16) -> Text<'a, Theme, Renderer> {
         .size(iced::Pixels(size.into()))
 }
 
+#[repr(u32)]
+#[derive(Debug, Clone, Copy)]
+pub enum LucideIcon {
+    ChartNoAxesColumnIncreasing = 57450,
+    Bell = 57433,
+    ChevronDown = 57453,
+    ChevronUp = 57456,
+    FileText = 57548,
+    Plus = 57661,
+    RefreshCw = 57669,
+    Trash2 = 57742,
+    TrendingUp = 57745,
+    X = 57778,
+    MousePointer2 = 57795,
+    History = 57845,
+    Braces = 58218,
+    Sparkles = 58386,
+    KeyRound = 58531,
+}
+
+pub fn lucide_icon_text<'a>(icon: LucideIcon, size: u16) -> Text<'a, Theme, Renderer> {
+    iced::widget::text(
+        char::from_u32(icon as u32)
+            .expect("Lucide icon codepoints must be valid Unicode scalar values")
+            .to_string(),
+    )
+    .font(LUCIDE_FONT)
+    .size(iced::Pixels(size.into()))
+}
+
 pub fn venue_icon(venue: exchange::adapter::Venue) -> Icon {
     match venue {
         exchange::adapter::Venue::Bybit => Icon::BybitLogo,
@@ -227,6 +259,42 @@ pub mod button {
                 }
                 _ => None,
             },
+            border: Border {
+                radius: 3.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub fn trade_buy(theme: &Theme, status: Status) -> Style {
+        trade_action(theme, status, true)
+    }
+
+    pub fn trade_sell(theme: &Theme, status: Status) -> Style {
+        trade_action(theme, status, false)
+    }
+
+    fn trade_action(theme: &Theme, status: Status, buy: bool) -> Style {
+        let palette = theme.extended_palette();
+        let base = if buy {
+            palette.success.base.color
+        } else {
+            palette.danger.base.color
+        };
+        let background = match status {
+            Status::Hovered => base.scale_alpha(0.9),
+            Status::Pressed => base.scale_alpha(0.7),
+            Status::Disabled => palette.background.weak.color,
+            Status::Active => base.scale_alpha(if palette.is_dark { 0.72 } else { 0.82 }),
+        };
+        Style {
+            text_color: if status == Status::Disabled {
+                palette.background.weak.text
+            } else {
+                iced::Color::WHITE
+            },
+            background: Some(background.into()),
             border: Border {
                 radius: 3.0.into(),
                 ..Default::default()
@@ -791,6 +859,7 @@ pub fn chart_toolbar(theme: &Theme) -> Style {
     }
 }
 
+#[allow(dead_code)] // ponytail: upstream helper; Pro renders fetch status via fetch_indicator
 pub fn chart_info_tooltip(theme: &Theme) -> Style {
     let palette = theme.extended_palette();
 
@@ -1066,4 +1135,41 @@ pub fn dashed_line_from_palette(palette: &'_ Extended) -> Stroke<'_> {
             .color
             .scale_alpha(if palette.is_dark { 0.8 } else { 1.0 }),
     )
+}
+
+/// Vertical scrollable with a 3px bar in its own gutter, so it never covers content.
+pub fn thin_scrollable<'a, M: 'a>(
+    content: impl Into<iced::Element<'a, M>>,
+) -> widget::Scrollable<'a, M> {
+    widget::scrollable(content)
+        .direction(widget::scrollable::Direction::Vertical(
+            widget::scrollable::Scrollbar::new()
+                .width(3)
+                .scroller_width(3)
+                .spacing(4),
+        ))
+        .style(thin_scroll_bar)
+}
+
+pub fn thin_scroll_bar(
+    theme: &Theme,
+    status: widget::scrollable::Status,
+) -> widget::scrollable::Style {
+    let mut style = scroll_bar(theme, status);
+    let palette = theme.extended_palette();
+    let active = matches!(
+        status,
+        widget::scrollable::Status::Hovered { .. } | widget::scrollable::Status::Dragged { .. }
+    );
+    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+        rail.background = None;
+        rail.border.width = 0.0;
+        rail.scroller.background = iced::Background::Color(if active {
+            palette.background.strong.color
+        } else {
+            palette.background.strong.color.scale_alpha(0.5)
+        });
+        rail.scroller.border.radius = 1.5.into();
+    }
+    style
 }

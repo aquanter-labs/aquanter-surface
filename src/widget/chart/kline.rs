@@ -12,6 +12,7 @@ mod layout;
 mod overlay;
 mod painting;
 mod presentation;
+mod pro;
 mod scene;
 pub mod studies;
 
@@ -137,6 +138,7 @@ struct GutterCacheKey {
 }
 
 struct State {
+    pro_drag: Option<(crate::trading::TradingLineId, f64)>,
     layers: CanvasLayers,
     scheduler: RenderScheduler,
     axis_badge_inputs: Option<overlay::AxisBadgeInputs>,
@@ -150,11 +152,13 @@ struct State {
     drawing: WidgetDrawingState,
     y_axis_gutter_width: f32,
     gutter_cache_key: Option<GutterCacheKey>,
+    seen_sync_gen: u64,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
+            pro_drag: None,
             layers: CanvasLayers::default(),
             scheduler: RenderScheduler::default(),
             axis_badge_inputs: None,
@@ -164,6 +168,7 @@ impl Default for State {
             legends: None,
             interaction: UserInteraction::default(),
             study_objects: StudyStates::default(),
+            seen_sync_gen: 0,
             drawing: WidgetDrawingState::default(),
             y_axis_gutter_width: Y_AXIS_GUTTER,
             gutter_cache_key: None,
@@ -212,6 +217,7 @@ pub enum PanelInteraction {
 
 #[derive(Debug, Clone)]
 pub enum KlineWidgetEvent {
+    TradingLineDragged(crate::trading::TradingLineId, f64, bool),
     UndoRequested,
     RedoRequested,
     EscapePressed,
@@ -219,9 +225,11 @@ pub enum KlineWidgetEvent {
     HorizontalWorldChanged(HorizontalWorld),
     HorizontalOffsetChanged(f32),
     PlotWidthChanged(f32),
+    AutoTickMultiplier(exchange::TickMultiplier),
     PrimaryAutoscaleDisabled,
     PrimaryAutoscaleToggled,
     PrimaryScaleModeCycleRequested,
+    FootprintSizeFit(Option<(YUnitRange, HorizontalWorld)>),
     PanelInteraction(PanelInteraction),
     Drawing(KlineWidgetDrawingEvent),
     Study(StudyObjectEvent),
@@ -249,7 +257,18 @@ impl From<KlineWidgetDrawingEvent> for KlineWidgetEvent {
     }
 }
 
+pub(crate) fn order_book_strip_width(plot_width: f32) -> f32 {
+    (plot_width.max(0.0) * 0.2).min(130.0)
+}
+
 pub struct KlineWidget<'a> {
+    pro_annotations: &'a [crate::ai::ChartAnnotation],
+    pro_trading: Option<&'a crate::trading::PositionOverlay>,
+    pro_market: Option<(
+        &'a data::chart::kline::pro::ProConfig,
+        &'a exchange::depth::Depth,
+    )>,
+    pro_liquidations: &'a [exchange::Liquidation],
     series: &'a [KlineSeries],
     indicator_host: &'a IndicatorHost,
     composition: &'a ChartComposition,
@@ -267,6 +286,7 @@ pub struct KlineWidget<'a> {
     autoscale_plot_width_offset: f32,
     pixel_ratio: PixelRatio,
     primary_viewport: PrimaryViewportState,
+    footprint_row_fit: bool,
     primary_scale_inverted: bool,
     indicator_y_ranges: &'a [(PanelId, YUnitRange)],
     indicator_presentation: IndicatorPresentationContext,
@@ -287,6 +307,10 @@ impl<'a> KlineWidget<'a> {
         theme: &'a ThemeState,
     ) -> Self {
         Self {
+            pro_annotations: &[],
+            pro_trading: None,
+            pro_market: None,
+            pro_liquidations: &[],
             series,
             indicator_host,
             composition,
@@ -311,6 +335,7 @@ impl<'a> KlineWidget<'a> {
             autoscale_plot_width_offset: 0.0,
             pixel_ratio: PixelRatio::default(),
             primary_viewport: PrimaryViewportState::Auto,
+            footprint_row_fit: false,
             primary_scale_inverted: false,
             indicator_y_ranges: &[],
             indicator_presentation,
@@ -366,6 +391,68 @@ impl<'a> KlineWidget<'a> {
         self
     }
 
+    pub fn with_footprint_row_fit(mut self, fitted: bool) -> Self {
+        self.footprint_row_fit = fitted;
+        self
+    }
+
+    fn order_book_inset_px(&self, plot_width: f32) -> f32 {
+        let Some((config, _)) = self.pro_market else {
+            return 0.0;
+        };
+        if self.footprint.visible
+            && config.is_enabled("OrderBook")
+            && !config.order_book_transparent
+        {
+            order_book_strip_width(plot_width)
+        } else {
+            0.0
+        }
+    }
+
+    fn latest_close(&self) -> Option<f64> {
+        let close = self.series.first()?.latest_point()?.kline.close.to_f64();
+        (close.is_finite() && close > 0.0).then_some(close)
+    }
+
+    fn y_window(&self, scene: &Scene, mid: f64, half: f64) -> Option<YUnitRange> {
+        if !mid.is_finite() || !half.is_finite() || half <= 0.0 {
+            return None;
+        }
+        let tick = self.series.first()?.tick_size().to_f64_lossy();
+        if !tick.is_finite() || tick <= 0.0 {
+            return None;
+        }
+        let min = (mid - half).max(tick);
+        let max = (mid + half).max(min + tick);
+        let scale = scene.primary.value_scale;
+        Some(YUnitRange::new(
+            scale.value_to_unit(min),
+            scale.value_to_unit(max),
+        ))
+    }
+
+    fn footprint_size_range(&self, scene: &Scene) -> Option<YUnitRange> {
+        let tick = self.series.first()?.tick_size().to_f64_lossy();
+        if !tick.is_finite() || tick <= 0.0 {
+            return None;
+        }
+        let rows = (scene.primary_plot().height.max(1.0) / 12.0).clamp(8.0, 120.0);
+        let half = f64::from(rows) * tick / 2.0;
+        let mid = self.latest_close().unwrap_or_else(|| {
+            let (low, high) = scene.primary_domain_value_range();
+            (low.to_f64() + high.to_f64()) / 2.0
+        });
+        self.y_window(scene, mid, half)
+    }
+
+    fn footprint_horizontal(&self, scene: &Scene) -> HorizontalWorld {
+        const READABLE_SPACING_PX: f32 = 72.0;
+        let width = scene.x_axis_plot_width().max(1.0);
+        let spacing = self.horizontal_world.spacing().max(READABLE_SPACING_PX);
+        HorizontalWorld::new(spacing, 0.0).with_latest_anchored(width)
+    }
+
     pub fn with_primary_scale_inverted(mut self, inverted: bool) -> Self {
         self.primary_scale_inverted = inverted;
         self
@@ -417,6 +504,10 @@ impl<'a> KlineWidget<'a> {
                 series: self.series,
                 candlestick: &self.candlestick,
                 footprint: &self.footprint,
+                quantity_format: self
+                    .pro_market
+                    .map(|(config, _)| config.quantity_format)
+                    .unwrap_or_default(),
             },
             study_objects: &self.study_objects,
             trade_data_enabled: self.trade_data_enabled,
@@ -540,6 +631,7 @@ impl<'a> KlineWidget<'a> {
             bounds,
             palette,
             self.primary_viewport.is_auto(),
+            self.footprint_row_fit,
         ));
 
         let generated_accents = self.theme.accents();
@@ -602,24 +694,33 @@ impl<'a> KlineWidget<'a> {
                 | CanvasLayer::StudyUnderlay
                 | CanvasLayer::SeriesPlots
                 | CanvasLayer::PriceBars => {
-                    self.plot_renderer().paint(
-                        &mut inputs,
-                        scene,
-                        &state.study_objects,
-                        palette,
-                        accents,
-                        pixels,
-                        layer,
-                    );
+                    for clip in self.pro_panel_clips(scene, true) {
+                        inputs.with_clip(clip, |inputs| {
+                            self.plot_renderer().paint(
+                                inputs,
+                                scene,
+                                &state.study_objects,
+                                palette,
+                                accents,
+                                pixels,
+                                layer,
+                            )
+                        });
+                    }
                     if layer == CanvasLayer::SeriesPlots {
                         self.fill_panel_titles(&mut inputs, scene, palette);
                         self.overlay_view(scene)
                             .paint_last_price_line(&mut inputs, scene, palette);
                     }
                 }
-                CanvasLayer::SavedDrawings => self
-                    .drawing_view_at(scene, None, state.interaction.modifiers())
-                    .fill_drawing_objects(&mut inputs, palette, accents, pixels),
+                CanvasLayer::SavedDrawings => {
+                    for clip in self.pro_panel_clips(scene, false) {
+                        inputs.with_clip(clip, |inputs| {
+                            self.drawing_view_at(scene, None, state.interaction.modifiers())
+                                .fill_drawing_objects(inputs, palette, accents, pixels)
+                        });
+                    }
+                }
                 CanvasLayer::YAxisLabels => self.fill_y_axis_labels(
                     &mut inputs,
                     scene,
@@ -635,6 +736,7 @@ impl<'a> KlineWidget<'a> {
                         .paint(&mut inputs, palette, &[])
                 }
                 CanvasLayer::Overlay => {
+                    self.paint_pro_overlays(&mut inputs, scene, palette, state.pro_drag);
                     self.overlay_view(scene).paint(
                         &mut inputs,
                         scene,
@@ -1392,7 +1494,9 @@ impl<'a> KlineWidget<'a> {
         let primary_scale_mode = self.resolved_panel_scale_mode(primary_panel);
         let primary_plot = panel_layout.panel(primary_panel)?.plot;
 
-        let x_axis_plot_width = panel_layout.primary_plot_width()?;
+        let full_plot_width = panel_layout.primary_plot_width()?;
+        let x_right_inset = self.order_book_inset_px(full_plot_width);
+        let x_axis_plot_width = (full_plot_width - x_right_inset).max(1.0);
         let horizontal_world = self.horizontal_world;
         let autoscale_plot_width = (x_axis_plot_width + self.autoscale_plot_width_offset).max(1.0);
 
@@ -1511,9 +1615,29 @@ impl<'a> KlineWidget<'a> {
             resolve_primary_scale(&fallback_domains)
         })?;
 
+        // Pro: fit-to-visible pins the latest close to an edge in a trend; keep it off the edges.
+        let (min_primary_unit, max_primary_unit) = match self.latest_close() {
+            Some(close)
+                if self.primary_viewport.is_auto() && primary_domain_display_override.is_none() =>
+            {
+                let (min, max) = keep_off_edges(
+                    min_primary_unit.0,
+                    max_primary_unit.0,
+                    primary_value_scale.value_to_unit(close).0,
+                    LATEST_EDGE_MARGIN,
+                );
+                (YUnit(min), YUnit(max))
+            }
+            _ => (min_primary_unit, max_primary_unit),
+        };
+
         let panel_controls =
             chrome::build_panel_control_hits(self.coordinates(), &panel_layout, primary_panel);
-        let corner_controls = chrome::build_corner_control_hits(&panel_layout, primary_scale_mode);
+        let corner_controls = chrome::build_corner_control_hits(
+            &panel_layout,
+            primary_scale_mode,
+            self.footprint.visible,
+        );
         let primary_value_step = primary_value_scale.quantization_step_f32();
         let primary_value_decimals = primary_value_precision
             .and_then(|precision| precision.decimals(self.base_ticker_info()));
@@ -1526,6 +1650,7 @@ impl<'a> KlineWidget<'a> {
                 min_unit: min_x_unit,
                 max_unit: max_x_unit,
             },
+            x_right_inset,
             bar_units,
             primary: PrimaryScale {
                 panel_index: primary_panel,
@@ -1544,6 +1669,85 @@ impl<'a> KlineWidget<'a> {
             panel_controls,
             corner_controls,
         })
+    }
+
+    /// Pro: shares this chart's hovered time/price; true when the shared value changed.
+    fn publish_synced_cursor(
+        &self,
+        scene: &Scene,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> bool {
+        if !crosshair_sync::enabled() {
+            return false;
+        }
+        let own = cursor
+            .position_in(bounds)
+            .and(scene.interaction.cursor)
+            .filter(|_| !scene.interaction.synced);
+        let Some(info) = own else {
+            return crosshair_sync::clear(bounds);
+        };
+        let Some(time) = scene.time_for_x_unit(info.x_unit) else {
+            return crosshair_sync::clear(bounds);
+        };
+        let price = info.y_primary_unit.map(|unit| {
+            self.panel_value_scale(info.panel_index)
+                .unit_to_value_f32(unit)
+        });
+        crosshair_sync::publish(crosshair_sync::Shared {
+            owner: bounds,
+            time,
+            price,
+            ticker: self.base_ticker_info(),
+        })
+    }
+
+    /// Pro: mirrors another chart's crosshair (time always, price when both chart the same coin).
+    fn apply_synced_cursor(
+        &self,
+        scene: &mut Scene,
+        bounds: Rectangle,
+        primary_panel: usize,
+        primary_plot: Rectangle,
+    ) {
+        let Some(shared) = crosshair_sync::get().filter(|shared| shared.owner != bounds) else {
+            return;
+        };
+        let Some(x_unit) = scene.x_unit_for_time(shared.time) else {
+            return;
+        };
+        if !(scene.x.min_unit..=scene.x.max_unit).contains(&x_unit) {
+            return;
+        }
+        let x_plot = scene.map_x_plot(x_unit);
+        // Price carries over between charts of the same coin, across venues and spot/perp.
+        let price = shared.price.filter(|_| {
+            matches!(
+                (shared.ticker, self.base_ticker_info()),
+                (Some(a), Some(b)) if a.ticker == b.ticker
+                    || exchange::directory::same_asset(a.ticker, b.ticker)
+            )
+        });
+        let (y_primary_unit, y_plot) = price
+            .map(|price| {
+                (
+                    self.panel_value_scale(primary_panel)
+                        .value_to_unit_f32(price),
+                    scene.map_primary_plot_with_anchor_f32(price, scene.primary.anchor),
+                )
+            })
+            .filter(|(_, y)| (primary_plot.y..=primary_plot.y + primary_plot.height).contains(y))
+            .map_or((None, primary_plot.y), |(unit, y)| (Some(unit), y));
+        scene.interaction.cursor = Some(CursorInfo {
+            x_unit,
+            panel_index: primary_panel,
+            y_primary_unit,
+            y_indicator_unit: None,
+            x_plot,
+            y_plot,
+        });
+        scene.interaction.synced = true;
     }
 
     fn build_scene_from_base(
@@ -1621,6 +1825,9 @@ impl<'a> KlineWidget<'a> {
             activity,
             layers,
         );
+        if scene.interaction.cursor.is_none() {
+            self.apply_synced_cursor(&mut scene, root_bounds, primary_panel, primary_plot);
+        }
         Some(scene)
     }
 
@@ -1900,6 +2107,20 @@ where
 
         let state = tree.state.downcast_mut::<State>();
 
+        // Pro: the owning chart re-renders after the pointer leaves so the shared crosshair clears.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+        ) && crosshair_sync::is_owner(layout.bounds())
+        {
+            state.scheduler.request(RenderRequest::Interaction);
+            shell.request_redraw();
+        }
+
+        if self.handle_pro_pointer(event, state, layout, cursor, shell) {
+            return;
+        }
+
         match event {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -2072,6 +2293,23 @@ where
                                 });
                         match chrome_click {
                             chrome::ChromeClick::Event(event) => {
+                                let event = match event {
+                                    KlineWidgetEvent::FootprintSizeFit(_) => {
+                                        let Some(scene) = scene.as_ref() else {
+                                            return;
+                                        };
+                                        KlineWidgetEvent::FootprintSizeFit(
+                                            (!self.footprint_row_fit)
+                                                .then(|| {
+                                                    self.footprint_size_range(scene).map(|range| {
+                                                        (range, self.footprint_horizontal(scene))
+                                                    })
+                                                })
+                                                .flatten(),
+                                        )
+                                    }
+                                    other => other,
+                                };
                                 shell.publish(M::from(event));
                                 state.scheduler.request(RenderRequest::All);
                                 shell.capture_event();
@@ -2339,6 +2577,11 @@ where
                     && (state.scene_cache.get(self.version).is_some()
                         || state.scheduler.presentation().is_some())
                 {
+                    let sync_gen = crosshair_sync::generation();
+                    if state.seen_sync_gen != sync_gen {
+                        state.seen_sync_gen = sync_gen;
+                        state.scheduler.request(RenderRequest::Interaction);
+                    }
                     let request = state.scheduler.admit(
                         self.version,
                         *now,
@@ -2350,11 +2593,21 @@ where
                     let scene = (request != RenderRequest::None)
                         .then(|| self.cached_scene(state, layout, cursor))
                         .flatten();
+                    if let Some(scene) = scene.as_ref()
+                        && self.publish_synced_cursor(scene, layout.bounds(), cursor)
+                    {
+                        // Let the other charts pick up the new position.
+                        shell.request_redraw();
+                    }
                     if let Some(scene) = scene.as_ref() {
                         for (panel_id, range) in self.viewports().reconciled_y_ranges(scene) {
                             shell.publish(M::from(KlineWidgetEvent::PanelInteraction(
                                 PanelInteraction::YViewportChanged { panel_id, range },
                             )));
+                        }
+                        if let Some(multiplier) = self.pro_auto_tick(scene) {
+                            shell
+                                .publish(M::from(KlineWidgetEvent::AutoTickMultiplier(multiplier)));
                         }
                     }
                     let utc_ms = chrono::Utc::now().timestamp_millis() as u64;
@@ -2557,6 +2810,10 @@ where
     ) -> advanced::mouse::Interaction {
         let state = tree.state.downcast_ref::<State>();
 
+        if state.pro_drag.is_some() {
+            return advanced::mouse::Interaction::ResizingVertically;
+        }
+
         if let Some(appearance) = state
             .interaction
             .drag_action()
@@ -2570,6 +2827,12 @@ where
         }
 
         let scene = self.cached_scene(state, layout, cursor);
+        if let (Some(scene), Some(position)) = (scene.as_ref(), cursor.position_in(layout.bounds()))
+            && self.drawing_snapshot.active_tool == DrawingTool::Cursor
+            && self.pro_line_hit(scene, position).is_some()
+        {
+            return advanced::mouse::Interaction::ResizingVertically;
+        }
         let Some(target) = scene.map(|scene| scene.interaction.target) else {
             return advanced::mouse::Interaction::default();
         };
@@ -2635,5 +2898,103 @@ where
 {
     fn from(chart: KlineWidget<'a>) -> Self {
         Self::new(chart)
+    }
+}
+
+/// Pro: share of the auto range kept between the latest close and either edge.
+const LATEST_EDGE_MARGIN: f64 = 0.3;
+
+/// Extends `lo..hi` so `last` sits at least `margin` of the span from either edge.
+/// Never shrinks; leaves the range alone when `last` is outside it (scrolled into history).
+fn keep_off_edges(lo: i64, hi: i64, last: i64, margin: f64) -> (i64, i64) {
+    if lo >= hi || !(lo..=hi).contains(&last) {
+        return (lo, hi);
+    }
+    // Solve (last - lo') / (hi - lo') = margin with hi fixed, and the mirror for hi'.
+    let k = margin / (1.0 - margin);
+    let lo = lo.min(last - ((hi - last) as f64 * k).round() as i64);
+    let hi = hi.max(last + ((last - lo) as f64 * k).round() as i64);
+    (lo, hi)
+}
+
+#[cfg(test)]
+mod keep_off_edges_tests {
+    use super::keep_off_edges;
+
+    #[test]
+    fn latest_at_bottom_moves_up_into_band() {
+        let (lo, hi) = keep_off_edges(0, 700, 0, 0.3);
+        assert_eq!((lo, hi), (-300, 700));
+        assert!(((0 - lo) as f64 / (hi - lo) as f64 - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn centered_or_out_of_range_is_untouched() {
+        assert_eq!(keep_off_edges(0, 100, 50, 0.3), (0, 100));
+        assert_eq!(keep_off_edges(0, 100, 500, 0.3), (0, 100));
+    }
+}
+
+/// Pro: one crosshair shared by every kline chart while sync is on.
+// ponytail: process-wide and not persisted; the owner is identified by its pane bounds.
+pub mod crosshair_sync {
+    use exchange::{TickerInfo, UnixMs};
+    use iced::Rectangle;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) struct Shared {
+        pub owner: Rectangle,
+        pub time: UnixMs,
+        pub price: Option<f32>,
+        pub ticker: Option<TickerInfo>,
+    }
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+
+    pub fn enabled() -> bool {
+        ENABLED.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle() {
+        ENABLED.fetch_xor(true, Ordering::Relaxed);
+        set(None);
+    }
+
+    pub(super) fn generation() -> u64 {
+        GENERATION.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn get() -> Option<Shared> {
+        if !enabled() {
+            return None;
+        }
+        *SHARED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn is_owner(bounds: Rectangle) -> bool {
+        get().is_some_and(|shared| shared.owner == bounds)
+    }
+
+    fn set(value: Option<Shared>) -> bool {
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if *shared == value {
+            return false;
+        }
+        *shared = value;
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    pub(super) fn publish(value: Shared) -> bool {
+        set(Some(value))
+    }
+
+    /// Clears the shared crosshair only if `bounds` owns it.
+    pub(super) fn clear(bounds: Rectangle) -> bool {
+        is_owner(bounds) && set(None)
     }
 }

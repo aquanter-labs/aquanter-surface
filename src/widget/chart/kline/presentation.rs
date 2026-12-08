@@ -1206,8 +1206,7 @@ impl<'a> IndicatorView<'a> {
                 self.indicator_instance(id).map(|instance| {
                     instance
                         .style_overrides
-                        .line_width(channel.color_slot)
-                        .map(f32::from)
+                        .precise_line_width(channel.color_slot)
                         .unwrap_or(channel.line_width)
                 })
             })
@@ -1238,8 +1237,7 @@ impl<'a> IndicatorView<'a> {
             })
             .and_then(|spec| spec.style_slot.as_deref());
         style_slot
-            .and_then(|slot| instance.style_overrides.line_width(slot))
-            .map(f32::from)
+            .and_then(|slot| instance.style_overrides.precise_line_width(slot))
             .unwrap_or_else(|| self.indicator_line_width(Some(value_id), channel))
     }
 
@@ -1250,8 +1248,7 @@ impl<'a> IndicatorView<'a> {
         fallback: f32,
     ) -> f32 {
         self.indicator_instance(value_id)
-            .and_then(|instance| instance.style_overrides.line_width(style_slot))
-            .map(f32::from)
+            .and_then(|instance| instance.style_overrides.precise_line_width(style_slot))
             .unwrap_or(fallback)
     }
 

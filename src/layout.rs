@@ -129,6 +129,9 @@ pub struct SavedState {
     pub volume_size_unit: exchange::SizeUnit,
     pub network: data::Network,
     pub cache_market_metadata: bool,
+    pub language: data::Language,
+    pub ai_cfg: data::config::ai::AiConfig,
+    pub alert_cfg: data::config::alerts::AlertConfig,
 }
 
 impl SavedState {
@@ -159,6 +162,9 @@ impl Default for SavedState {
             volume_size_unit: exchange::SizeUnit::default(),
             network: data::Network::default(),
             cache_market_metadata: false,
+            language: data::Language::default(),
+            ai_cfg: Default::default(),
+            alert_cfg: Default::default(),
         }
     }
 }
@@ -213,6 +219,13 @@ impl From<&pane::State> for data::Pane {
             pane::Content::Starter => data::Pane::Starter {
                 link_group: pane.link_group,
             },
+            pane::Content::AiAnalysis => data::Pane::AiAnalysisPanel {
+                link_group: pane.link_group,
+            },
+            pane::Content::Trading(trader) => data::Pane::TradingPanel {
+                config: trader.config(),
+                link_group: pane.link_group,
+            },
             pane::Content::ShaderHeatmap(heatmap) => data::Pane::ShaderHeatmap {
                 indicators: heatmap.indicator_config().clone(),
                 stream_type: streams,
@@ -243,6 +256,13 @@ impl From<&pane::State> for data::Pane {
 }
 
 pub fn configuration(pane: data::Pane) -> Configuration<pane::State> {
+    configuration_with_trading(pane, None)
+}
+
+fn configuration_with_trading(
+    pane: data::Pane,
+    legacy_trading: Option<&data::config::trading::TradingConfig>,
+) -> Configuration<pane::State> {
     match pane {
         data::Pane::Split { axis, ratio, a, b } => Configuration::Split {
             axis: match axis {
@@ -250,8 +270,8 @@ pub fn configuration(pane: data::Pane) -> Configuration<pane::State> {
                 Axis::Vertical => pane_grid::Axis::Vertical,
             },
             ratio,
-            a: Box::new(configuration(*a)),
-            b: Box::new(configuration(*b)),
+            a: Box::new(configuration_with_trading(*a, legacy_trading)),
+            b: Box::new(configuration_with_trading(*b, legacy_trading)),
         },
         data::Pane::Starter { link_group } => Configuration::Pane(pane::State::from_config(
             pane::Content::Starter,
@@ -259,6 +279,47 @@ pub fn configuration(pane: data::Pane) -> Configuration<pane::State> {
             data::layout::pane::Settings::default(),
             link_group,
         )),
+        data::Pane::AiAnalysis => Configuration::Pane(pane::State::from_config(
+            pane::Content::AiAnalysis,
+            vec![],
+            data::layout::pane::Settings::default(),
+            None,
+        )),
+        data::Pane::AiAnalysisPanel { link_group } => {
+            Configuration::Pane(pane::State::from_config(
+                pane::Content::AiAnalysis,
+                vec![],
+                data::layout::pane::Settings::default(),
+                link_group,
+            ))
+        }
+        data::Pane::Trading => Configuration::Pane(pane::State::from_config(
+            pane::Content::Trading(Box::new(crate::trading::Trader::new(
+                {
+                    let mut config = legacy_trading.cloned().unwrap_or_default();
+                    config.account_id = data::config::trading::SHARED_ACCOUNT_ID.to_string();
+                    if let Err(error) = data::config::trading::migrate_legacy_credentials(
+                        &config.account_id,
+                        config.testnet,
+                    ) {
+                        log::warn!("{error}");
+                    }
+                    config
+                },
+                None,
+            ))),
+            vec![],
+            data::layout::pane::Settings::default(),
+            None,
+        )),
+        data::Pane::TradingPanel { config, link_group } => {
+            Configuration::Pane(pane::State::from_config(
+                pane::Content::Trading(Box::new(crate::trading::Trader::new(config, None))),
+                vec![],
+                data::layout::pane::Settings::default(),
+                link_group,
+            ))
+        }
         data::Pane::ShaderHeatmap {
             indicators,
             stream_type,
@@ -332,14 +393,18 @@ pub fn load_saved_state() -> SavedState {
                 let mut popout_windows = Vec::new();
 
                 for (pane, window_spec) in &layout.dashboard.popout {
-                    let configuration = configuration(pane.clone());
+                    let configuration =
+                        configuration_with_trading(pane.clone(), Some(&state.trading_cfg));
                     popout_windows.push((configuration, *window_spec));
                 }
 
                 let layout_id = Uuid::new_v4();
 
                 let dashboard = Dashboard::from_config(
-                    configuration(layout.dashboard.pane.clone()),
+                    configuration_with_trading(
+                        layout.dashboard.pane.clone(),
+                        Some(&state.trading_cfg),
+                    ),
                     popout_windows,
                     layout.dashboard.chart_settings,
                 );
@@ -384,13 +449,24 @@ pub fn load_saved_state() -> SavedState {
 
             // Hydrate secrets from keychain into the network config
             let mut network = state.network.clone();
+            if network.proxy.is_none() {
+                network.proxy = state.proxy_cfg.clone();
+            }
+            if state.trade_fetch_enabled == Some(true)
+                && matches!(
+                    network.trade_fetch_mode,
+                    data::config::network::TradeFetchMode::Off
+                )
+            {
+                network.trade_fetch_mode = data::config::network::TradeFetchMode::Exchange;
+            }
             if network.server_auth_token.is_none()
                 && let Some(ref url) = network.server_url
             {
                 network.server_auth_token = data::config::auth::load_server_token(url);
             }
             exchange::unit::qty::set_preferred_currency(state.size_in_quote_ccy);
-            crate::connector::fetcher::set_trade_fetch_mode(state.network.trade_fetch_mode.clone());
+            crate::connector::fetcher::set_trade_fetch_mode(network.trade_fetch_mode.clone());
 
             if let Some(proxy) = network.proxy.as_mut()
                 && proxy.auth().is_none()
@@ -411,6 +487,9 @@ pub fn load_saved_state() -> SavedState {
                 volume_size_unit: state.size_in_quote_ccy,
                 network,
                 cache_market_metadata: state.cache_market_metadata,
+                language: state.language,
+                ai_cfg: state.ai_cfg,
+                alert_cfg: state.alert_cfg,
             }
         }
         Err(e) => {

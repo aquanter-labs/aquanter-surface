@@ -44,6 +44,25 @@ pub fn is_trade_fetch_enabled() -> bool {
     trade_fetch_mode() != TradeFetchMode::Off
 }
 
+/// Venues whose own API serves historical trades.
+pub fn venue_has_trade_history(exchange: Exchange) -> bool {
+    matches!(
+        exchange.venue(),
+        exchange::adapter::Venue::Binance
+            | exchange::adapter::Venue::Bybit
+            | exchange::adapter::Venue::Okex
+    )
+}
+
+/// Whether a historical trade fetch for `exchange` can succeed right now.
+pub fn has_trade_history(exchange: Exchange) -> bool {
+    match trade_fetch_mode() {
+        TradeFetchMode::Off => false,
+        TradeFetchMode::Server => true,
+        TradeFetchMode::Exchange => venue_has_trade_history(exchange),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum FetchedData {
     Trades {
@@ -131,6 +150,7 @@ impl RequestHandler {
                         if let Some(existing) = self.requests.get_mut(&existing_id) {
                             existing.status = RequestStatus::Pending;
                             existing.received_trades = 0;
+                            existing.covered = None;
                         }
                         return Ok(Some(existing_id));
                     }
@@ -208,15 +228,24 @@ impl RequestHandler {
             .map(|request| request.fetch_type)
     }
 
-    pub fn pending_trade_count(&self) -> Option<usize> {
+    /// Trades received so far and the fraction of the requested time range they cover.
+    pub fn pending_trade_progress(&self) -> Option<(usize, Option<f32>)> {
         self.requests.values().find_map(|request| {
-            (request.status == RequestStatus::Pending
-                && matches!(request.fetch_type, FetchRange::Trades(..)))
-            .then_some(request.received_trades)
+            let FetchRange::Trades(from, to) = request.fetch_type else {
+                return None;
+            };
+            (request.status == RequestStatus::Pending).then(|| {
+                let span = to.0.saturating_sub(from.0);
+                let progress = request.covered.filter(|_| span > 0).map(|(lo, hi)| {
+                    (hi.min(to.0).saturating_sub(lo.max(from.0)) as f32 / span as f32)
+                        .clamp(0.0, 1.0)
+                });
+                (request.received_trades, progress)
+            })
         })
     }
 
-    pub fn record_trade_batch(&mut self, id: Uuid, count: usize) -> bool {
+    pub fn record_trade_batch(&mut self, id: Uuid, count: usize, span: Option<(u64, u64)>) -> bool {
         let Some(request) = self.requests.get_mut(&id) else {
             return false;
         };
@@ -228,6 +257,13 @@ impl RequestHandler {
         }
 
         request.received_trades = request.received_trades.saturating_add(count);
+        if let Some((lo, hi)) = span {
+            // ponytail: assumes batches arrive contiguously from one end of the range
+            request.covered = Some(match request.covered {
+                Some((a, b)) => (a.min(lo), b.max(hi)),
+                None => (lo, hi),
+            });
+        }
         true
     }
 
@@ -344,6 +380,8 @@ struct FetchRequest {
     fetch_type: FetchRange,
     status: RequestStatus,
     received_trades: usize,
+    /// Earliest/latest trade time received, for progress display.
+    covered: Option<(u64, u64)>,
 }
 
 impl FetchRequest {
@@ -352,6 +390,7 @@ impl FetchRequest {
             fetch_type,
             status: RequestStatus::Pending,
             received_trades: 0,
+            covered: None,
         }
     }
 
@@ -594,13 +633,13 @@ pub fn request_fetch(
                 });
 
             if let Some(trade_stream @ StreamKind::Trades { ticker_info }) = trade_stream {
-                let is_binance = matches!(
-                    ticker_info.exchange(),
-                    Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
-                );
+                let has_venue_history = venue_has_trade_history(ticker_info.exchange());
                 let mode = trade_fetch_mode();
                 let server = sources.server.clone();
-                let data_path = data::data_path(Some("market_data/binance/"));
+                let data_path = data::data_path(Some(&format!(
+                    "market_data/{}/",
+                    format!("{:?}", ticker_info.exchange().venue()).to_lowercase()
+                )));
 
                 if let Some(ref client) = server {
                     log::debug!(
@@ -617,20 +656,20 @@ pub fn request_fetch(
                         error: "Server mode selected but the server URL is invalid.".to_string(),
                         req_id: Some(req_id),
                     });
-                } else if is_binance {
+                } else if has_venue_history {
                     log::debug!(
                         "Trade fetch: using direct exchange API for {}",
                         ticker_info.exchange()
                     );
                 } else {
                     log::warn!(
-                        "Trade fetch via exchange API is only supported for Binance, got {}",
+                        "Trade fetch via exchange API is only supported for Binance, Bybit and OKX, got {}",
                         ticker_info.exchange()
                     );
                     return Task::done(FetchUpdate::Error {
                         pane_id,
                         error: format!(
-                            "Trade fetch via exchange API is only supported for Binance, got {}",
+                            "Trade fetch via exchange API is only supported for Binance, Bybit and OKX, got {}",
                             ticker_info.exchange()
                         ),
                         req_id: Some(req_id),
@@ -838,8 +877,7 @@ fn advance_kline_page(
     Ok(page.next_from)
 }
 
-/// Fetch trades from the configured source using a single forward-paging
-/// loop (oldest → newest).
+/// Fetch trades newest-first so the latest price fills before older history.
 ///
 /// Returns `Ok(true)` when at least one trade was received, `Ok(false)`
 /// when the source confirmed the range has no data.
@@ -852,53 +890,198 @@ pub fn fetch_trades_paged(
     data_path: PathBuf,
 ) -> impl Straw<bool, Vec<Trade>, AdapterError> {
     sipper(async move |mut progress| {
-        let mut cursor = from_time;
+        // Windows are half-open `[start, end)` and walk newest → oldest; each
+        // window is paged oldest → newest until complete before moving on.
+        let mut end = to_time.saturating_add(1);
+        let mut span = TRADE_WINDOW_MIN_MS;
         let mut had_data = false;
 
-        while cursor < to_time {
-            let prev_cursor = cursor;
+        while end > from_time {
+            let today = UnixMs::now().floor_to(Timeframe::D1);
+            let start = if server.is_some() {
+                end.saturating_sub(TRADE_WINDOW_MIN_MS).max(from_time)
+            } else {
+                direct_trade_window_start(from_time, end, today, span)
+            };
 
             if let Some(ref client) = server {
-                let parsed = client
-                    .fetch_trades_arrow(ticker_info, cursor, to_time, ARROW_LIMIT)
-                    .await?;
-
-                let is_empty = parsed.raw_row_count == 0;
-                if !is_empty {
-                    had_data = had_data || !parsed.trades.is_empty();
-                    cursor = parsed.last_ts.map_or(cursor, |t| t.saturating_add(1));
-                }
-                if !parsed.trades.is_empty() {
-                    progress.send(parsed.trades).await;
-                }
-                if is_empty {
-                    break;
+                let mut cursor = start;
+                while cursor < end {
+                    let mut parsed = client
+                        .fetch_trades_arrow(ticker_info, cursor, end, ARROW_LIMIT)
+                        .await?;
+                    let next = server_trade_page(
+                        &mut parsed.trades,
+                        cursor,
+                        end,
+                        parsed.raw_row_count,
+                        parsed.last_ts,
+                    )?;
+                    if !parsed.trades.is_empty() {
+                        had_data = true;
+                        progress.send(parsed.trades).await;
+                    }
+                    let Some(next) = next else {
+                        break;
+                    };
+                    cursor = next;
                 }
             } else {
                 let batch = handles
-                    .fetch_trades(ticker_info, cursor, Some(data_path.clone()))
+                    .fetch_trades(ticker_info, start, end, Some(data_path.clone()))
                     .await?;
-
-                if batch.is_empty() {
-                    break;
+                span = if batch.len() < 1000 {
+                    (span * 2).min(TRADE_WINDOW_MAX_MS)
+                } else {
+                    TRADE_WINDOW_MIN_MS
+                };
+                if !batch.is_empty() {
+                    had_data = true;
+                    progress.send(batch).await;
                 }
-
-                had_data = true;
-                cursor = batch.last().map_or(cursor, |t| t.time.saturating_add(1));
-                progress.send(batch).await;
             }
 
-            if cursor <= prev_cursor {
-                log::error!(
-                    "paging cursor did not advance past {prev_cursor:?} despite a non-empty response; \
-             aborting to avoid an infinite loop (source may be malformed)"
-                );
-                return Err(AdapterError::ParseError(
-                    "Source may be malformed. Check logs for details.".to_string(),
-                ));
+            if start >= end {
+                return Err(malformed_trade_source(end));
             }
+            end = start;
         }
 
         Ok(had_data)
     })
+}
+
+const TRADE_WINDOW_MIN_MS: u64 = 60_000;
+const TRADE_WINDOW_MAX_MS: u64 = 60 * 60_000;
+
+/// Start of the next direct-fetch window ending at `end`. Today's data is
+/// fetched in short windows so the latest trades arrive first; earlier days
+/// are fetched as whole UTC days, matching Binance's daily archives.
+fn direct_trade_window_start(from: UnixMs, end: UnixMs, today: UnixMs, span: u64) -> UnixMs {
+    let start = if end > today {
+        end.saturating_sub(span).max(today)
+    } else {
+        end.saturating_sub(1).floor_to(Timeframe::D1)
+    };
+    start.max(from)
+}
+
+/// Keeps the complete part of a server page and returns where the next page
+/// starts. The server has no trade cursor, so a full page may stop inside its
+/// last millisecond: that millisecond is dropped here and refetched whole.
+fn server_trade_page(
+    trades: &mut Vec<Trade>,
+    cursor: UnixMs,
+    end: UnixMs,
+    raw_row_count: usize,
+    last_ts: Option<UnixMs>,
+) -> Result<Option<UnixMs>, AdapterError> {
+    trades.retain(|trade| trade.time < end);
+    if raw_row_count < ARROW_LIMIT {
+        return Ok(None);
+    }
+    let boundary = last_ts.unwrap_or(cursor);
+    if boundary <= cursor {
+        log::error!(
+            "trade page at {cursor:?} is filled by a single millisecond; the server needs a trade-id cursor to page it"
+        );
+        return Err(AdapterError::ParseError(
+            "Trade page limit reached within one millisecond".to_string(),
+        ));
+    }
+    trades.retain(|trade| trade.time < boundary);
+    Ok(Some(boundary))
+}
+
+fn malformed_trade_source(at: UnixMs) -> AdapterError {
+    log::error!(
+        "trade paging did not advance at {at:?}; aborting to avoid an infinite loop (source may be malformed)"
+    );
+    AdapterError::ParseError("Source may be malformed. Check logs for details.".to_string())
+}
+
+#[cfg(test)]
+mod trade_window_tests {
+    use super::{ARROW_LIMIT, TRADE_WINDOW_MIN_MS, direct_trade_window_start, server_trade_page};
+    use exchange::{Trade, UnixMs, unit::Price, unit::Qty};
+
+    fn trades(times: &[u64]) -> Vec<Trade> {
+        times
+            .iter()
+            .map(|&time| Trade {
+                time: UnixMs::new(time),
+                is_sell: false,
+                price: Price::from_f64(1.0),
+                qty: Qty::ZERO,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn full_server_page_refetches_its_last_millisecond() {
+        let mut page = trades(&[10, 11, 12, 12]);
+        let next = server_trade_page(
+            &mut page,
+            UnixMs::new(10),
+            UnixMs::new(100),
+            ARROW_LIMIT,
+            Some(UnixMs::new(12)),
+        )
+        .unwrap();
+        assert_eq!(next, Some(UnixMs::new(12)));
+        assert!(page.iter().all(|trade| trade.time < UnixMs::new(12)));
+        assert_eq!(page.len(), 2);
+
+        let mut last = trades(&[12, 12, 13, 100]);
+        assert_eq!(
+            server_trade_page(
+                &mut last,
+                UnixMs::new(12),
+                UnixMs::new(100),
+                4,
+                Some(UnixMs::new(100))
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(last.len(), 3);
+
+        let mut stuck = trades(&[12, 12]);
+        assert!(
+            server_trade_page(
+                &mut stuck,
+                UnixMs::new(12),
+                UnixMs::new(100),
+                ARROW_LIMIT,
+                Some(UnixMs::new(12))
+            )
+            .is_err()
+        );
+    }
+
+    const DAY: u64 = 86_400_000;
+
+    #[test]
+    fn direct_windows_tile_the_range_without_gaps() {
+        let today = UnixMs::new(10 * DAY);
+        let from = UnixMs::new(8 * DAY + 5);
+        let mut end = UnixMs::new(10 * DAY + 150_000);
+        let mut starts = Vec::new();
+        while end > from {
+            let start = direct_trade_window_start(from, end, today, TRADE_WINDOW_MIN_MS);
+            assert!(start < end);
+            starts.push(start.as_u64());
+            end = start;
+        }
+        assert_eq!(
+            starts,
+            vec![
+                10 * DAY + 90_000,
+                10 * DAY + 30_000,
+                10 * DAY,
+                9 * DAY,
+                8 * DAY + 5
+            ]
+        );
+    }
 }
