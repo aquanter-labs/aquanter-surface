@@ -206,6 +206,7 @@ pub(super) async fn fetch_ticker_metadata(
             }
             if let Some(contract_type) = item["contractType"].as_str()
                 && contract_type != "PERPETUAL"
+                && contract_type != "TRADIFI_PERPETUAL"
             {
                 return Ok(None);
             }
@@ -216,9 +217,10 @@ pub(super) async fn fetch_ticker_metadata(
             {
                 return Ok(None);
             }
-            if let Some(status) = item["status"].as_str()
+            if let Some(status) = item["status"]
+                .as_str()
+                .or_else(|| item["contractStatus"].as_str())
                 && status != "TRADING"
-                && status != "HALT"
             {
                 return Ok(None);
             }
