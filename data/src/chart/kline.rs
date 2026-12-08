@@ -6,6 +6,7 @@ pub mod fetch_plan;
 pub mod footprint;
 pub mod indicators;
 pub mod poc;
+pub mod pro;
 pub mod series;
 pub mod studies;
 pub mod viewport;
@@ -440,6 +441,8 @@ pub struct IndicatorStyleOverrides {
     #[serde(default)]
     line_widths: BTreeMap<String, u8>,
     #[serde(default)]
+    precise_line_widths: BTreeMap<String, f32>,
+    #[serde(default)]
     stroke_styles: BTreeMap<String, LineStrokeStyle>,
 }
 
@@ -449,6 +452,7 @@ impl Default for IndicatorStyleOverrides {
             fill_visible: true,
             colors: BTreeMap::new(),
             line_widths: BTreeMap::new(),
+            precise_line_widths: BTreeMap::new(),
             stroke_styles: BTreeMap::new(),
         }
     }
@@ -475,6 +479,20 @@ impl IndicatorStyleOverrides {
         self.line_widths.get(id).copied()
     }
 
+    pub fn precise_line_width(&self, id: &str) -> Option<f32> {
+        self.precise_line_widths
+            .get(id)
+            .copied()
+            .or_else(|| self.line_width(id).map(f32::from))
+    }
+
+    pub fn set_precise_line_width(&mut self, id: impl Into<String>, width: f32) {
+        let id = id.into();
+        if !id.trim().is_empty() && width.is_finite() && width > 0.0 {
+            self.precise_line_widths.insert(id, width.min(64.0));
+        }
+    }
+
     pub fn stroke_style(&self, id: &str) -> Option<LineStrokeStyle> {
         self.stroke_styles.get(id).copied()
     }
@@ -485,6 +503,7 @@ impl IndicatorStyleOverrides {
             return false;
         }
         let width = width.clamp(MIN_LINE_WIDTH, MAX_LINE_WIDTH);
+        self.precise_line_widths.remove(&id);
         if self.line_width(&id) == Some(width) {
             return false;
         }
@@ -509,6 +528,9 @@ impl IndicatorStyleOverrides {
             *width = (*width).clamp(MIN_LINE_WIDTH, MAX_LINE_WIDTH);
         }
         self.line_widths.retain(|id, _| !id.trim().is_empty());
+        self.precise_line_widths.retain(|id, width| {
+            !id.trim().is_empty() && width.is_finite() && *width > 0.0 && *width <= 64.0
+        });
         self.stroke_styles.retain(|id, _| !id.trim().is_empty());
         self.colors.retain(|id, _| !id.trim().is_empty());
         self
@@ -523,6 +545,9 @@ impl IndicatorStyleOverrides {
             .line_widths
             .retain(|id, _| slots.iter().any(|slot| slot.id == *id));
         normalized
+            .precise_line_widths
+            .retain(|id, _| slots.iter().any(|slot| slot.id == *id));
+        normalized
             .stroke_styles
             .retain(|id, _| slots.iter().any(|slot| slot.id == *id));
         normalized
@@ -532,9 +557,11 @@ impl IndicatorStyleOverrides {
         let changed = !self.fill_visible
             || !self.colors.is_empty()
             || !self.line_widths.is_empty()
+            || !self.precise_line_widths.is_empty()
             || !self.stroke_styles.is_empty();
         self.colors.clear();
         self.line_widths.clear();
+        self.precise_line_widths.clear();
         self.stroke_styles.clear();
         self.fill_visible = true;
         changed
@@ -1252,9 +1279,10 @@ impl Default for Config {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChartOptions {
+    pub pro: pro::ProConfig,
     #[serde(rename = "trade_data_enabled")]
     pub trade_data_requested: bool,
     pub legend_visibility: LegendVisibility,

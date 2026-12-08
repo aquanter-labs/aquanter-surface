@@ -1,11 +1,16 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub mod ai;
+pub mod alerts;
 pub mod auth;
+pub mod keychain;
+pub mod language;
 pub mod network;
 pub mod sidebar;
 pub mod state;
 pub mod theme;
 pub mod timezone;
+pub mod trading;
 
 pub const MIN_SCALE: f32 = 0.8;
 pub const MAX_SCALE: f32 = 1.5;

@@ -3,6 +3,7 @@ mod core;
 pub mod language;
 mod loader;
 pub mod manifest;
+pub mod pro;
 mod registry;
 pub mod scripting;
 
