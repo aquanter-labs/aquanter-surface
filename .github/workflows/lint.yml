@@ -54,19 +54,19 @@ jobs:
 
             - name: Test indicator engine
               if: github.event_name == 'workflow_dispatch'
-              run: cargo test -p flowsurface-indicator-engine --locked
+              run: cargo test -p aquanter-surface-indicator-engine --locked
 
             - name: Test application
               if: github.event_name == 'workflow_dispatch'
-              run: cargo test -p flowsurface --bin flowsurface --locked
+              run: cargo test -p aquanter-surface --bin aquanter-surface --locked
 
             - name: Validate repository indicator sources
               if: github.event_name == 'workflow_dispatch'
-              run: cargo test -p flowsurface-data --lib --locked
+              run: cargo test -p aquanter-surface-data --lib --locked
 
             - name: Smoke-test bundled indicator sources
               if: github.event_name == 'workflow_dispatch'
-              run: cargo run --locked -p flowsurface-indicator-engine --bin flowsurface-indicator -- test data/indicators/sources --namespace core
+              run: cargo run --locked -p aquanter-surface-indicator-engine --bin aquanter-indicator -- test data/indicators/sources --namespace core,pro
 
             - name: Verify workspace packages
               if: github.event_name == 'workflow_dispatch'
