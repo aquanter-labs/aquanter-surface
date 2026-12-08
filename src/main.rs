@@ -1,15 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(clippy::large_enum_variant)] // ponytail: iced Message/state enums, boxing every variant buys nothing
 
+mod ai;
+mod alerts;
 mod audio;
 mod connector;
 mod deferred;
+use data::i18n;
+use data::i18n::tr;
 mod layout;
 mod logger;
+mod mcp;
 mod modal;
 mod notify;
 mod screen;
 mod style;
 mod theme;
+mod trading;
 mod version;
 mod widget;
 mod window;
@@ -36,7 +43,8 @@ use widget::{
 use iced::{
     Alignment, Element, Subscription, Task, keyboard, padding,
     widget::{
-        button, column, container, pane_grid, row, rule, text, tooltip::Position as TooltipPosition,
+        button, column, container, pane_grid, row, rule, scrollable, text,
+        tooltip::Position as TooltipPosition,
     },
 };
 use std::borrow::Cow;
@@ -44,10 +52,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 fn main() {
+    let migration = data::migrate_legacy_data_dir();
+
     logger::install_panic_hook();
 
     if let Err(err) = logger::setup(cfg!(debug_assertions)) {
         logger::report_stderr(&format!("Failed to initialize logger: {err}"));
+    }
+
+    match migration {
+        Ok(true) => log::info!("Copied settings from the Flowsurface data directory"),
+        Ok(false) => {}
+        Err(err) => log::error!("Failed to copy settings from Flowsurface: {err}"),
     }
 
     if let Err(error) = data::initialize_indicator_catalog() {
@@ -69,6 +85,7 @@ fn main() {
         fonts: vec![
             Cow::Borrowed(style::AZERET_MONO_BYTES),
             Cow::Borrowed(style::ICONS_BYTES),
+            Cow::Borrowed(style::LUCIDE_BYTES),
         ],
         default_text_size: style::text_size::BODY.into(),
         ..Default::default()
@@ -87,6 +104,9 @@ fn main() {
 
 struct Flowsurface {
     main_window: window::Window,
+    ai_agent: ai::Agent,
+    alerts: alerts::Alerts,
+    pending_ai_alert: Option<PendingAiAlert>,
     sidebar: screen::sidebar::Sidebar,
     layout_manager: LayoutManager,
     theme_editor: ThemeEditor,
@@ -100,8 +120,16 @@ struct Flowsurface {
     network: Deferred<data::Network>,
 }
 
+struct PendingAiAlert {
+    layout_id: uuid::Uuid,
+    actions: data::config::alerts::AlertActions,
+}
+
 #[derive(Debug, Clone)]
 enum Message {
+    Ai(ai::Message),
+    Alerts(alerts::Message),
+    Mcp(mcp::Request),
     Sidebar(screen::sidebar::Message),
     MarketWsEvent(exchange::Event),
     Dashboard {
@@ -152,8 +180,10 @@ impl Flowsurface {
 
         let (audio_stream, audio_init_err) = AudioStream::new(saved_state.audio_cfg);
 
+        i18n::set_language(saved_state.language);
         let settings = modal::settings::Settings::new(
             saved_state.timezone,
+            saved_state.language,
             saved_state.scale_factor,
             saved_state.volume_size_unit,
             boot,
@@ -162,6 +192,9 @@ impl Flowsurface {
 
         let mut state = Self {
             main_window: window::Window::new(main_window_id),
+            ai_agent: ai::Agent::new(saved_state.ai_cfg),
+            alerts: alerts::Alerts::new(saved_state.alert_cfg),
+            pending_ai_alert: None,
             layout_manager: saved_state.layout_manager,
             theme_editor: ThemeEditor::new(saved_state.custom_theme),
             window_scale_factors: window::WindowScaleFactors::new(main_window_id),
@@ -230,12 +263,134 @@ impl Flowsurface {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Alerts(message) => {
+                self.alerts.update(message);
+            }
+            Message::Mcp(request) => {
+                let (result, task) = mcp::handle(self, &request.tool, &request.args);
+                let _ = request.reply.send(result);
+                return task;
+            }
+            Message::Ai(message) => {
+                if matches!(&message, ai::Message::SelectHistory(_)) {
+                    let sources = self
+                        .active_dashboard()
+                        .analysis_sources(self.main_window.id);
+                    self.ai_agent.set_sources(sources);
+                }
+                let annotation_selection_changed = matches!(
+                    &message,
+                    ai::Message::SelectHistory(_)
+                        | ai::Message::CloseHistoryDetail
+                        | ai::Message::ToggleHistory
+                        | ai::Message::ShowOnChartChanged(_)
+                        | ai::Message::ChartLevelsChanged(_)
+                        | ai::Message::ChartTradeChanged(_)
+                );
+                let annotation_cleared = matches!(
+                    &message,
+                    ai::Message::ClearHistory | ai::Message::SourceChanged(_)
+                );
+                if matches!(message, ai::Message::RefreshSnapshot) {
+                    let sources = self
+                        .active_dashboard()
+                        .analysis_sources(self.main_window.id);
+                    self.ai_agent.set_sources(sources);
+                }
+                let automatic = matches!(message, ai::Message::AutoAnalyze);
+                let snapshot = if matches!(
+                    message,
+                    ai::Message::RefreshSnapshot | ai::Message::Analyze | ai::Message::AutoAnalyze
+                ) {
+                    let (short_bars, long_bars) = self.ai_agent.bar_limits();
+                    let layout_id = if automatic {
+                        self.pending_ai_alert
+                            .as_ref()
+                            .map(|pending| pending.layout_id)
+                    } else {
+                        self.layout_manager
+                            .active_layout_id()
+                            .map(|layout| layout.unique)
+                    };
+                    layout_id.and_then(|layout_id| {
+                        self.layout_manager.get(layout_id).and_then(|layout| {
+                            layout.dashboard.analysis_snapshot(
+                                self.main_window.id,
+                                self.ai_agent.selected_source(),
+                                short_bars,
+                                long_bars,
+                                automatic,
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
+                let analysis_finished = matches!(&message, ai::Message::AnalysisCompleted(_));
+                let analysis_completed = matches!(&message, ai::Message::AnalysisCompleted(Ok(_)));
+                let task = self.ai_agent.update(message, snapshot).map(Message::Ai);
+                if annotation_selection_changed || annotation_cleared || analysis_completed {
+                    for layout in &mut self.layout_manager.layouts {
+                        layout.dashboard.clear_ai_annotations(self.main_window.id);
+                    }
+                }
+                if annotation_selection_changed
+                    && let Some((source, annotation)) = self.ai_agent.displayed_chart_annotation()
+                {
+                    for layout in &mut self.layout_manager.layouts {
+                        layout.dashboard.set_ai_annotation(
+                            self.main_window.id,
+                            source,
+                            annotation.clone(),
+                        );
+                    }
+                }
+                if analysis_completed
+                    && let (Some(source), Some(annotation)) = (
+                        self.ai_agent.analysis_source(),
+                        self.ai_agent.chart_annotation(),
+                    )
+                {
+                    let main_window = self.main_window.id;
+                    let layout_id = self
+                        .pending_ai_alert
+                        .as_ref()
+                        .map(|pending| pending.layout_id)
+                        .or_else(|| {
+                            self.layout_manager
+                                .active_layout_id()
+                                .map(|layout| layout.unique)
+                        });
+                    if let Some(layout_id) = layout_id
+                        && let Some(layout) = self.layout_manager.get_mut(layout_id)
+                    {
+                        layout
+                            .dashboard
+                            .set_ai_annotation(main_window, source, annotation);
+                    }
+                }
+                if analysis_finished {
+                    let pending = self.pending_ai_alert.take();
+                    if let Some(pending) = pending {
+                        let alert = if analysis_completed {
+                            self.ai_agent
+                                .take_auto_alert()
+                                .map(|alert| notify::Alert::ai(alert.title, alert.body))
+                        } else {
+                            None
+                        }
+                        .unwrap_or_else(|| {
+                            notify::Alert::ai(tr("Analysis failed"), self.ai_agent.status())
+                        });
+                        if pending.actions.system_notification {
+                            self.notifications.publish_system(alert);
+                        }
+                    }
+                }
+                return task;
+            }
             Message::MarketWsEvent(event) => {
                 let main_window_id = self.main_window.id;
-                if self.layout_manager.active_layout_id().is_none() {
-                    return Task::none();
-                }
-                let dashboard = self.active_dashboard_mut();
 
                 match event {
                     exchange::Event::Connected(_streams) => {}
@@ -243,41 +398,139 @@ impl Flowsurface {
                         log::info!("a stream disconnected from WS: {reason:?}");
                     }
                     exchange::Event::DepthReceived(stream, update_t, depth) => {
-                        let task =
-                            dashboard.ingest_live_depth(&stream, update_t, depth, main_window_id);
-                        return self.map_dashboard_task(task, None);
+                        return Task::batch(self.layout_manager.layouts.iter_mut().map(|layout| {
+                            let layout_id = layout.id.unique;
+                            layout
+                                .dashboard
+                                .ingest_live_depth(&stream, update_t, depth.clone(), main_window_id)
+                                .map(move |event| Message::Dashboard {
+                                    layout_id: Some(layout_id),
+                                    event,
+                                })
+                        }));
                     }
                     exchange::Event::TradesReceived(stream, update_t, buffer) => {
-                        let task = dashboard.ingest_live_trades(
-                            &stream,
-                            &buffer,
-                            update_t,
-                            main_window_id,
-                        );
-
                         if let Some(msg) = self.audio_stream.try_play_sound(&stream, &buffer) {
                             self.notifications.push(Toast::error(msg));
                         }
 
-                        return self.map_dashboard_task(task, None);
+                        return Task::batch(self.layout_manager.layouts.iter_mut().map(|layout| {
+                            let layout_id = layout.id.unique;
+                            layout
+                                .dashboard
+                                .ingest_live_trades(&stream, &buffer, update_t, main_window_id)
+                                .map(move |event| Message::Dashboard {
+                                    layout_id: Some(layout_id),
+                                    event,
+                                })
+                        }));
                     }
                     exchange::Event::KlineReceived(stream, kline) => {
-                        let task = dashboard.ingest_live_kline(&stream, &kline, main_window_id);
-                        return self.map_dashboard_task(task, None);
+                        return Task::batch(self.layout_manager.layouts.iter_mut().map(|layout| {
+                            let layout_id = layout.id.unique;
+                            layout
+                                .dashboard
+                                .ingest_live_kline(&stream, &kline, main_window_id)
+                                .map(move |event| Message::Dashboard {
+                                    layout_id: Some(layout_id),
+                                    event,
+                                })
+                        }));
+                    }
+                    exchange::Event::LiquidationsReceived(stream, liquidations) => {
+                        return Task::batch(self.layout_manager.layouts.iter_mut().map(|layout| {
+                            let layout_id = layout.id.unique;
+                            layout
+                                .dashboard
+                                .ingest_liquidations(&stream, &liquidations, main_window_id)
+                                .map(move |event| Message::Dashboard {
+                                    layout_id: Some(layout_id),
+                                    event,
+                                })
+                        }));
                     }
                 }
             }
             Message::Tick(now) => {
                 let main_window_id = self.main_window.id;
                 let data_sources = Arc::clone(&self.data_sources);
-                if self.layout_manager.active_layout_id().is_none() {
-                    return Task::none();
+                let proxy = self.network.wanted().proxy.clone();
+                let mut tasks = vec![];
+                for layout in &mut self.layout_manager.layouts {
+                    let layout_id = layout.id.unique;
+                    layout.dashboard.sync_trading(main_window_id, proxy.clone());
+                    tasks.push(
+                        layout
+                            .dashboard
+                            .tick(now, &data_sources, main_window_id)
+                            .map(move |event| Message::Dashboard {
+                                layout_id: Some(layout_id),
+                                event,
+                            }),
+                    );
+                    tasks.push(layout.dashboard.tick_trading(main_window_id, now).map(
+                        move |event| Message::Dashboard {
+                            layout_id: Some(layout_id),
+                            event,
+                        },
+                    ));
+                }
+                let alert_sources = self
+                    .layout_manager
+                    .layouts
+                    .iter()
+                    .flat_map(|layout| {
+                        layout
+                            .dashboard
+                            .alert_sources(main_window_id, layout.id.unique)
+                    })
+                    .collect::<Vec<_>>();
+                let observations = self
+                    .layout_manager
+                    .layouts
+                    .iter()
+                    .flat_map(|layout| layout.dashboard.alert_observations(main_window_id))
+                    .collect::<Vec<_>>();
+                self.alerts.set_sources(alert_sources);
+                for triggered in self.alerts.poll(&observations) {
+                    if triggered.actions.system_notification {
+                        self.notifications.publish_system(notify::Alert::market(
+                            &triggered.title,
+                            &triggered.body,
+                        ));
+                    }
+                    if triggered.actions.ai_analysis
+                        && self.pending_ai_alert.is_none()
+                        && !self.ai_agent.is_loading()
+                        && let Some(ai_source) = triggered.ai_source_pane
+                    {
+                        if let Some(layout) = self.layout_manager.get(triggered.layout_id) {
+                            let sources = layout.dashboard.analysis_sources(main_window_id);
+                            self.ai_agent.set_sources(sources);
+                            if self.ai_agent.select_source(ai_source) {
+                                self.pending_ai_alert = Some(PendingAiAlert {
+                                    layout_id: triggered.layout_id,
+                                    actions: triggered.actions,
+                                });
+                                tasks.push(Task::done(Message::Ai(ai::Message::AutoAnalyze)));
+                            }
+                        }
+                    } else if triggered.actions.ai_analysis && triggered.ai_source_pane.is_none() {
+                        self.notifications.push(Toast::error(format!(
+                            "{} has no matching Kline or Footprint source for AI analysis.",
+                            triggered.title
+                        )));
+                    } else if triggered.actions.ai_analysis
+                        && (self.pending_ai_alert.is_some() || self.ai_agent.is_loading())
+                    {
+                        self.notifications.push(Toast::error(
+                            tr("AI analysis skipped because another alert analysis is running.")
+                                .to_string(),
+                        ));
+                    }
                 }
 
-                let task = self
-                    .active_dashboard_mut()
-                    .tick(now, &data_sources, main_window_id);
-                return self.map_dashboard_task(task, None);
+                return Task::batch(tasks);
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
             Message::WindowScaleFactorUpdated {
@@ -331,6 +584,7 @@ impl Flowsurface {
                 };
 
                 let additional_task = match event {
+                    Some(dashboard::Event::Ai(message)) => Task::done(Message::Ai(message)),
                     Some(dashboard::Event::OpenUrlRequested(url)) => {
                         self.open_url(&url);
                         Task::none()
@@ -551,6 +805,12 @@ impl Flowsurface {
                         self.theme_editor.reset_input();
                         self.replace_theme(theme);
                     }
+                    Some(Action::LanguageChanged) => {
+                        let (main_window, theme) =
+                            (self.main_window.id, self.theme.current().clone());
+                        self.active_dashboard_mut()
+                            .theme_updated(main_window, &theme);
+                    }
                     Some(Action::SetMetadataCaching(enabled)) => {
                         self.sidebar.set_cache_enabled(enabled);
                     }
@@ -694,6 +954,7 @@ impl Flowsurface {
                     self.settings.timezone,
                     pixel_ratio,
                     &self.theme,
+                    &self.ai_agent,
                     self.layout_manager.chart_resources(),
                 )
                 .map(move |msg| Message::Dashboard {
@@ -705,7 +966,7 @@ impl Flowsurface {
                 #[cfg(target_os = "macos")]
                 {
                     iced::widget::center(
-                        text("FLOWSURFACE")
+                        text("AQUANTER SURFACE")
                             .font(iced::Font {
                                 weight: iced::font::Weight::Bold,
                                 ..Default::default()
@@ -745,6 +1006,7 @@ impl Flowsurface {
                         self.settings.timezone,
                         pixel_ratio,
                         &self.theme,
+                        &self.ai_agent,
                         self.layout_manager.chart_resources(),
                     )
                     .map(move |msg| Message::Dashboard {
@@ -774,9 +1036,9 @@ impl Flowsurface {
 
     fn title(&self, _window: window::Id) -> String {
         if let Some(id) = self.layout_manager.active_layout_id() {
-            format!("Flowsurface [{}]", id.name)
+            format!("Aquanter Surface [{}]", id.name)
         } else {
-            "Flowsurface".to_string()
+            "Aquanter Surface".to_string()
         }
     }
 
@@ -788,12 +1050,17 @@ impl Flowsurface {
         let window_events = window::events().map(Message::WindowEvent);
         let sidebar = self.sidebar.subscription().map(Message::Sidebar);
 
-        let exchange_streams = self
-            .active_dashboard()
-            .market_subscriptions(&self.data_sources.exchange)
-            .map(Message::MarketWsEvent);
+        let streams = exchange::adapter::UniqueStreams::from(
+            self.layout_manager
+                .layouts
+                .iter()
+                .flat_map(|layout| layout.dashboard.streams.iter()),
+        );
+        let exchange_streams =
+            Dashboard::market_subscriptions(&streams, &self.data_sources.exchange)
+                .map(Message::MarketWsEvent);
 
-        let tick = iced::window::frames().map(Message::Tick);
+        let tick = iced::time::every(std::time::Duration::from_millis(250)).map(Message::Tick);
 
         let hotkeys = keyboard::listen().filter_map(|event| {
             let keyboard::Event::KeyPressed { key, .. } = event else {
@@ -805,12 +1072,19 @@ impl Flowsurface {
             }
         });
 
+        let mcp = if self.ai_agent.mcp_enabled() {
+            mcp::subscription(self.ai_agent.mcp_port()).map(Message::Mcp)
+        } else {
+            Subscription::none()
+        };
+
         Subscription::batch(vec![
             exchange_streams,
             sidebar,
             window_events,
             tick,
             hotkeys,
+            mcp,
         ])
     }
 
@@ -989,7 +1263,7 @@ impl Flowsurface {
                     let is_main_window = window_id == main_window;
 
                     let reset_pane_button = {
-                        let btn = button(text("Reset").align_x(Alignment::Center))
+                        let btn = button(text(tr("Reset")).align_x(Alignment::Center))
                             .width(iced::Length::Fill);
                         if is_main_window {
                             let dashboard_msg = Message::Dashboard {
@@ -1006,7 +1280,7 @@ impl Flowsurface {
                         }
                     };
                     let split_pane_button = {
-                        let btn = button(text("Split").align_x(Alignment::Center))
+                        let btn = button(text(tr("Split")).align_x(Alignment::Center))
                             .width(iced::Length::Fill);
                         if is_main_window {
                             let dashboard_msg = Message::Dashboard {
@@ -1031,7 +1305,7 @@ impl Flowsurface {
                             tooltip(
                                 reset_pane_button,
                                 if is_main_window {
-                                    Some("Reset selected pane")
+                                    Some(tr("Reset selected pane"))
                                 } else {
                                     None
                                 },
@@ -1040,7 +1314,7 @@ impl Flowsurface {
                             tooltip(
                                 split_pane_button,
                                 if is_main_window {
-                                    Some("Split selected pane horizontally")
+                                    Some(tr("Split selected pane horizontally"))
                                 } else {
                                     None
                                 },
@@ -1051,13 +1325,13 @@ impl Flowsurface {
                     ]
                     .spacing(8)
                 } else {
-                    let reset_pane_button =
-                        button(text("Reset").align_x(Alignment::Center)).width(iced::Length::Fill);
-                    let split_pane_button =
-                        button(text("Split").align_x(Alignment::Center)).width(iced::Length::Fill);
+                    let reset_pane_button = button(text(tr("Reset")).align_x(Alignment::Center))
+                        .width(iced::Length::Fill);
+                    let split_pane_button = button(text(tr("Split")).align_x(Alignment::Center))
+                        .width(iced::Length::Fill);
 
                     column![
-                        text("No pane selected"),
+                        text(tr("No pane selected")),
                         row![
                             tooltip(reset_pane_button, None, TooltipPosition::Top),
                             tooltip(split_pane_button, None, TooltipPosition::Top),
@@ -1105,9 +1379,21 @@ impl Flowsurface {
 
                 dashboard_modal(
                     base,
-                    self.audio_stream
-                        .view(trade_streams_list)
-                        .map(Message::AudioStream),
+                    container(scrollable(
+                        column![
+                            self.audio_stream
+                                .view(trade_streams_list)
+                                .map(Message::AudioStream),
+                            rule::horizontal(1),
+                            self.alerts
+                                .view(self.settings.timezone)
+                                .map(Message::Alerts),
+                        ]
+                        .spacing(20),
+                    ))
+                    .max_width(360)
+                    .padding(16)
+                    .style(style::dashboard_modal),
                     Message::Sidebar(screen::sidebar::Message::ToggleSidebarMenu(None)),
                     padding,
                     Alignment::Start,
@@ -1191,20 +1477,25 @@ impl Flowsurface {
 
         let audio_cfg = data::AudioStream::from(&self.audio_stream);
 
-        let state = data::State::from_parts(
-            layouts,
-            self.theme.data_theme(),
-            self.theme_editor.custom_theme.clone().map(data::Theme),
-            main_window_spec,
-            self.settings.timezone,
-            self.sidebar.state.clone(),
-            self.settings.scale_factor,
-            audio_cfg,
-            self.network.wanted().for_persistence(),
-            *self.settings.volume_size_unit.wanted(),
-            self.sidebar.cache_enabled(),
-            *self.settings.boot.wanted(),
-        );
+        let state = data::State {
+            language: self.settings.language,
+            ..data::State::from_parts(
+                layouts,
+                self.theme.data_theme(),
+                self.theme_editor.custom_theme.clone().map(data::Theme),
+                main_window_spec,
+                self.settings.timezone,
+                self.sidebar.state.clone(),
+                self.settings.scale_factor,
+                audio_cfg,
+                self.network.wanted().for_persistence(),
+                *self.settings.volume_size_unit.wanted(),
+                self.sidebar.cache_enabled(),
+                *self.settings.boot.wanted(),
+                self.ai_agent.config().clone(),
+                self.alerts.config().clone(),
+            )
+        };
 
         match serde_json::to_string(&state) {
             Ok(layout_str) => {

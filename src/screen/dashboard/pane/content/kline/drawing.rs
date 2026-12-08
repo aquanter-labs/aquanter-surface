@@ -12,6 +12,7 @@ use crate::widget::{color_swatch_button, tooltip};
 use data::chart::kline::DrawingSettings;
 use data::chart::kline::composition::{ChartComposition, PanelId};
 use data::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
+use data::i18n::tr;
 
 use iced::widget::{checkbox, pick_list, row, text, tooltip::Position as TooltipPosition};
 use iced::{Element, Length};
@@ -80,7 +81,7 @@ where
     .width(Length::Fill);
 
     if selected.is_mixed() {
-        picker = picker.placeholder("Mixed");
+        picker = picker.placeholder(tr("Mixed"));
     }
 
     picker.into()
@@ -97,7 +98,7 @@ where
     let is_mixed = current.is_mixed();
 
     let tooltip = if is_mixed {
-        "Width: Mixed".to_string()
+        tr("Width: Mixed").to_string()
     } else {
         format!("Width: {current_value}")
     };
@@ -270,6 +271,7 @@ impl DrawingState {
                 | DrawingMessage::SetSelectedDrawingFillColor(_)
                 | DrawingMessage::SetSelectedDrawingFillShade(_)
                 | DrawingMessage::SetSelectedDrawingStrokeWidth(_)
+                | DrawingMessage::SetSelectedProfileRows(_)
                 | DrawingMessage::SetHorizontalLineRay(_)
                 | DrawingMessage::SetBoxExtendRight(_)
                 | DrawingMessage::DeleteSelectedDrawing
@@ -283,6 +285,7 @@ impl DrawingState {
             Event::Tools(
                 message @ (DrawingMessage::SelectTool(_)
                 | DrawingMessage::ToggleMagnet
+                | DrawingMessage::ToggleCrosshairSync
                 | DrawingMessage::ShowToolsPage
                 | DrawingMessage::ShowObjectListPage
                 | DrawingMessage::ClearSelection
@@ -499,6 +502,7 @@ struct DrawingSelectionSummary<'a> {
     fill_shade: SharedValue<ThemeColorShade>,
     box_extend_right: SharedValue<bool>,
     horizontal_line_ray: SharedValue<bool>,
+    profile_rows: SharedValue<u16>,
 }
 
 impl DrawingSelectionSummary<'_> {
@@ -518,6 +522,7 @@ enum DrawingStyleChange {
     FillColor(ThemeAccent),
     FillShade(ThemeColorShade),
     StrokeWidth(f32),
+    ProfileRows(u16),
 }
 
 impl DrawingStyleChange {
@@ -526,6 +531,7 @@ impl DrawingStyleChange {
             Self::FillColor(_) | Self::FillShade(_) => {
                 matches!(object, DrawingObject::Box { .. })
             }
+            Self::ProfileRows(_) => matches!(object, DrawingObject::VolumeProfile { .. }),
             Self::StrokeColor(_) | Self::StrokeShade(_) | Self::StrokeWidth(_) => true,
         }
     }
@@ -555,6 +561,7 @@ impl DrawingStyleChange {
             Self::StrokeWidth(width) => {
                 style.set_stroke_width(width);
             }
+            Self::ProfileRows(rows) => style.profile_rows = rows,
         }
 
         *style != before
@@ -571,6 +578,7 @@ enum DrawingObjectChange {
 pub enum DrawingMessage {
     SelectTool(DrawingTool),
     ToggleMagnet,
+    ToggleCrosshairSync,
     ShowToolsPage,
     ShowObjectListPage,
     ClearSelection,
@@ -580,6 +588,7 @@ pub enum DrawingMessage {
     SetSelectedDrawingFillColor(ThemeAccent),
     SetSelectedDrawingFillShade(ThemeColorShade),
     SetSelectedDrawingStrokeWidth(f32),
+    SetSelectedProfileRows(u16),
     SelectBoxBorderStyle,
     SelectBoxFillStyle,
     SetHorizontalLineRay(bool),
@@ -877,7 +886,15 @@ impl DrawingTools {
                     }),
             );
 
+        let profile_rows = shared_value(
+            editable
+                .iter()
+                .filter(|drawing| matches!(drawing.object, DrawingObject::VolumeProfile { .. }))
+                .map(|drawing| drawing.style.profile_rows),
+        );
+
         Some(DrawingSelectionSummary {
+            profile_rows,
             selected,
             capabilities,
             stroke_color,
@@ -905,6 +922,10 @@ impl DrawingTools {
             }
             DrawingMessage::ToggleMagnet => {
                 self.magnet_enabled = !self.magnet_enabled;
+                DrawingUpdate::Visual
+            }
+            DrawingMessage::ToggleCrosshairSync => {
+                crate::widget::chart::kline::crosshair_sync::toggle();
                 DrawingUpdate::Visual
             }
             DrawingMessage::ShowToolsPage => {
@@ -967,6 +988,13 @@ impl DrawingTools {
             }
             DrawingMessage::SetSelectedDrawingStrokeWidth(width) => {
                 if self.update_selected_style(DrawingStyleChange::StrokeWidth(width), settings) {
+                    DrawingUpdate::AtomicEdit
+                } else {
+                    DrawingUpdate::None
+                }
+            }
+            DrawingMessage::SetSelectedProfileRows(rows) => {
+                if self.update_selected_style(DrawingStyleChange::ProfileRows(rows), settings) {
                     DrawingUpdate::AtomicEdit
                 } else {
                     DrawingUpdate::None
@@ -1121,7 +1149,7 @@ impl DrawingTools {
                     .push(drawing_toolbar_divider())
                     .push(drawing_extend_checkbox(
                         selection.box_extend_right,
-                        "Extend right",
+                        tr("Extend right"),
                         DrawingMessage::SetBoxExtendRight,
                         on_sidebar_message,
                     ));
@@ -1135,12 +1163,29 @@ impl DrawingTools {
                 ));
             }
 
+            if !matches!(selection.profile_rows, SharedValue::Unavailable) {
+                let mut rows = pick_list(
+                    data::chart::kline::drawing::PROFILE_ROW_CHOICES,
+                    selection.profile_rows.uniform(),
+                    move |rows| on_sidebar_message(DrawingMessage::SetSelectedProfileRows(rows)),
+                )
+                .padding(4)
+                .width(64);
+                if selection.profile_rows.is_mixed() {
+                    rows = rows.placeholder(tr("Mixed"));
+                }
+                controls = controls
+                    .push(drawing_toolbar_divider())
+                    .push(text(tr("Rows")))
+                    .push(rows);
+            }
+
             if selection.capabilities.has_horizontal_lines() {
                 controls = controls
                     .push(drawing_toolbar_divider())
                     .push(drawing_extend_checkbox(
                         selection.horizontal_line_ray,
-                        "Ray",
+                        tr("Ray"),
                         DrawingMessage::SetHorizontalLineRay,
                         on_sidebar_message,
                     ));
@@ -1238,15 +1283,15 @@ impl DrawingTools {
 
         if self.tick_mode {
             content = content.push(
-                iced::widget::text(
+                iced::widget::text(tr(
                     "Tick drawings last until you leave tick mode or reset its data.",
-                )
+                ))
                 .size(style::text_size::SMALL),
             );
         }
         if self.drawings.is_empty() {
             content =
-                content.push(iced::widget::text("No drawings").size(style::text_size::SECTION));
+                content.push(iced::widget::text(tr("No drawings")).size(style::text_size::SECTION));
         } else {
             let mut grouped: Vec<(Option<PanelId>, Vec<&DrawingEntity>)> = Vec::new();
 
@@ -1279,10 +1324,11 @@ impl DrawingTools {
             }
         }
 
-        let remove_all_button =
-            iced::widget::button(iced::widget::text("Remove All").align_x(iced::Alignment::Center))
-                .style(|theme, status| style::button::cancel(theme, status, false))
-                .width(iced::Length::Fill);
+        let remove_all_button = iced::widget::button(
+            iced::widget::text(tr("Remove All")).align_x(iced::Alignment::Center),
+        )
+        .style(|theme, status| style::button::cancel(theme, status, false))
+        .width(iced::Length::Fill);
 
         if !self.drawings.is_empty() {
             content = content.push(row![
@@ -1318,6 +1364,7 @@ impl DrawingTools {
                 DrawingTool::HorizontalLine => style::Icon::HorizontalLine,
                 DrawingTool::VerticalLine => style::Icon::VerticalLine,
                 DrawingTool::Measure => style::Icon::Ruler,
+                DrawingTool::VolumeProfile => style::Icon::Layers,
             };
 
             let btn =
@@ -1347,7 +1394,20 @@ impl DrawingTools {
         .on_press(on_sidebar_message(DrawingMessage::ToggleMagnet));
         tools = tools.push(tooltip(
             magnet_button,
-            Some("Magnet"),
+            Some(tr("Magnet")),
+            TooltipPosition::Right,
+        ));
+
+        let sync_enabled = crate::widget::chart::kline::crosshair_sync::enabled();
+        let sync_button = iced::widget::button(
+            style::icon_text(style::Icon::Link, 16).align_x(iced::Alignment::Center),
+        )
+        .style(move |theme, status| style::button::transparent(theme, status, sync_enabled))
+        .width(iced::Length::Fill)
+        .on_press(on_sidebar_message(DrawingMessage::ToggleCrosshairSync));
+        tools = tools.push(tooltip(
+            sync_button,
+            Some(tr("Sync crosshair across charts")),
             TooltipPosition::Right,
         ));
 
@@ -1359,7 +1419,7 @@ impl DrawingTools {
         .on_press(on_sidebar_message(DrawingMessage::ShowObjectListPage));
         tools = tools.push(tooltip(
             objects_button,
-            Some("Drawings"),
+            Some(tr("Drawings")),
             TooltipPosition::Right,
         ));
 
@@ -1734,6 +1794,17 @@ impl DrawingTools {
                 self.selected_drawings.clear();
                 true
             }
+            DrawingTool::VolumeProfile => {
+                self.interaction = DrawingInteraction::Drafting(DrawingDraft::VolumeProfile {
+                    start: anchor,
+                    current: anchor,
+                    style: settings
+                        .style_defaults
+                        .style_for(DrawingTool::VolumeProfile),
+                });
+                self.selected_drawings.clear();
+                true
+            }
             DrawingTool::Box => {
                 self.interaction = DrawingInteraction::Drafting(DrawingDraft::Box {
                     start: anchor,
@@ -1933,17 +2004,17 @@ impl DrawingTools {
 
     fn panel_group_title(composition: &ChartComposition, panel_id: Option<PanelId>) -> String {
         let Some(panel_id) = panel_id else {
-            return "All Panels".to_string();
+            return tr("All Panels").to_string();
         };
         if panel_id.is_main() {
-            return "Main".to_string();
+            return tr("Main").to_string();
         }
 
         composition
             .panel(panel_id)
             .and_then(|panel| panel.title.as_deref())
             .filter(|title| !title.is_empty())
-            .unwrap_or("Unavailable panel")
+            .unwrap_or(tr("Unavailable panel"))
             .to_string()
     }
 

@@ -1,4 +1,4 @@
-mod content;
+pub(crate) mod content;
 pub mod settings;
 mod state;
 

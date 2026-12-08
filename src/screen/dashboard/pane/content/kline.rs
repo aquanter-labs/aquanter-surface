@@ -4,6 +4,7 @@ mod history;
 mod indicator_browser;
 mod layout;
 mod presentation;
+mod pro;
 mod profile;
 mod rebuild;
 mod settings;
@@ -25,6 +26,7 @@ use crate::widget::chart::kline::{
 use crate::widget::inspector::{InspectorBody, InspectorContent, InspectorFooter};
 use crate::widget::series_editor;
 use crate::window::PixelRatio;
+use data::i18n::tr;
 
 use drawing::{DrawingMessage, DrawingState, DrawingTools, DrawingUpdate};
 use fetch::FetchCoordinator;
@@ -68,6 +70,8 @@ const FLOATING_TOOLBAR_HEIGHT: f32 = 36.0;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.0;
 
 pub enum Action {
+    TradingLineDragged(crate::trading::TradingLineId, f64, bool),
+    TradingChartConfirm(bool),
     RemoveSeries(TickerInfo),
     RequestFetch(Vec<FetchSpec>),
     OpenUrl(String),
@@ -79,6 +83,7 @@ pub enum Action {
 #[derive(Debug, Clone)]
 pub enum Message {
     Chart(KlineWidgetEvent),
+    TradingChartConfirm(bool),
     Drawing(drawing::Event),
     ToggleDrawingSidebar,
     CloseContextualSettings,
@@ -90,6 +95,7 @@ pub enum Message {
 }
 
 pub struct KlineChart {
+    pro: pro::ProState,
     pub selected_preset: Option<uuid::Uuid>,
     basis: Basis,
     viewport: ViewportState,
@@ -105,6 +111,7 @@ pub struct KlineChart {
     settings_reconfigure_pending: bool,
     render_invalidation: RenderInvalidation,
     last_maintenance_at: Instant,
+    tick_step_automatic: bool,
 }
 
 struct PreparedSettings {
@@ -139,13 +146,13 @@ impl PreparedSettings {
                     .collect(),
                 snapshot.splits.clone(),
             )
-            .ok_or("A chart must have exactly one price panel.")?
+            .ok_or(tr("A chart must have exactly one price panel."))?
         };
 
         Ok(Self {
             primary_scale_inverted: snapshot.primary_scale_inverted,
             primary_series_style: snapshot.primary_series_style,
-            options: snapshot.options,
+            options: snapshot.options.clone(),
             studies: StudySnapshot::from_settings(snapshot).normalized_for_basis(basis),
             composition,
             instances,
@@ -156,7 +163,7 @@ impl PreparedSettings {
         SettingsSnapshot {
             primary_scale_inverted: self.primary_scale_inverted,
             primary_series_style: self.primary_series_style,
-            options: self.options,
+            options: self.options.clone(),
             panels: self
                 .composition
                 .panels
@@ -182,6 +189,7 @@ impl KlineChart {
         let indicators = IndicatorState::new();
 
         let mut chart = Self {
+            pro: pro::ProState::default(),
             selected_preset: None,
             basis,
             viewport: ViewportState::default(),
@@ -197,6 +205,7 @@ impl KlineChart {
             last_maintenance_at: Instant::now(),
             render_invalidation: RenderInvalidation::new(),
             settings_reconfigure_pending: false,
+            tick_step_automatic: true,
         };
 
         let _ = chart.data.add_ticker(base_ticker, chart.basis);
@@ -280,6 +289,22 @@ impl KlineChart {
                     return self
                         .apply_browser_action(ChartCommand::Study(StudyCommand::Toggle(study)));
                 }
+                indicator_browser::Message::TogglePro(name) => {
+                    let mut config = self.options.pro.clone();
+                    let enable = !config.is_enabled(name);
+                    if enable {
+                        config.enabled.push(name.to_owned());
+                    } else {
+                        config.enabled.retain(|entry| entry != name);
+                    }
+                    if name == "OrderBook" {
+                        config.show_footprint_orderbook = enable;
+                    }
+                    let _ = self.apply_command(ChartCommand::SetProConfig { config });
+                }
+                indicator_browser::Message::ConfigurePro(name) => {
+                    self.change_settings_target(|inspector| inspector.open_pro(name));
+                }
             },
             Message::OpenNetworkSettings => return Some(Action::OpenNetworkSettings),
             Message::Settings(message) => {
@@ -298,11 +323,23 @@ impl KlineChart {
                 return action;
             }
             Message::Drawing(message) => {
+                if matches!(
+                    message,
+                    drawing::Event::Tools(DrawingMessage::DeleteAllDrawings)
+                ) {
+                    self.clear_ai_annotation();
+                }
                 let update = self.drawings.update(message, &mut chart_settings.drawing);
                 self.apply_drawing_update(update);
             }
+            Message::TradingChartConfirm(confirm) => {
+                return Some(Action::TradingChartConfirm(confirm));
+            }
             Message::Chart(event) => {
                 match event {
+                    KlineWidgetEvent::TradingLineDragged(id, price, finished) => {
+                        return Some(Action::TradingLineDragged(id, price, finished));
+                    }
                     KlineWidgetEvent::Drawing(event) => {
                         let update = self
                             .drawings
@@ -349,12 +386,24 @@ impl KlineChart {
                     KlineWidgetEvent::PanelInteraction(interaction) => match interaction {
                         PanelInteraction::YViewportChanged { panel_id, range } => {
                             let composition = &self.indicators.composition;
+                            if composition.primary_panel_id() == Some(panel_id)
+                                && self.viewport.footprint_rows_fitted
+                            {
+                                self.viewport.footprint_rows_fitted = false;
+                                self.render_invalidation.invalidate();
+                            }
                             if self.viewport.set_panel_range(composition, panel_id, range) {
                                 self.render_invalidation.invalidate();
                             }
                         }
                         PanelInteraction::YViewportReset { panel_id } => {
                             let composition = &self.indicators.composition;
+                            if composition.primary_panel_id() == Some(panel_id)
+                                && self.viewport.footprint_rows_fitted
+                            {
+                                self.viewport.footprint_rows_fitted = false;
+                                self.render_invalidation.invalidate();
+                            }
                             if self.viewport.reset_panel_range(composition, panel_id) {
                                 self.render_invalidation.invalidate();
                             }
@@ -393,6 +442,8 @@ impl KlineChart {
                         }
                     },
                     KlineWidgetEvent::HorizontalWorldChanged(world) => {
+                        self.viewport.footprint_rows_fitted = false;
+                        self.viewport.footprint_saved_horizontal = None;
                         self.viewport.horizontal_world = world;
                         self.render_invalidation.invalidate();
                     }
@@ -400,6 +451,11 @@ impl KlineChart {
                         self.viewport.horizontal_world =
                             self.viewport.horizontal_world.with_offset(offset);
                         self.render_invalidation.invalidate();
+                    }
+                    KlineWidgetEvent::AutoTickMultiplier(multiplier) => {
+                        if self.options.pro.auto_tick_size {
+                            self.apply_tick_multiplier(multiplier);
+                        }
                     }
                     KlineWidgetEvent::PlotWidthChanged(plot_width) => {
                         if self.viewport.plot_width == Some(plot_width) {
@@ -420,8 +476,35 @@ impl KlineChart {
                             .viewport
                             .toggle_primary_autoscale(&self.indicators.composition)
                         {
+                            if self.viewport.primary.is_auto() {
+                                self.viewport.footprint_rows_fitted = false;
+                                if let Some(saved) = self.viewport.footprint_saved_horizontal.take()
+                                {
+                                    self.viewport.horizontal_world = saved;
+                                }
+                            }
                             self.render_invalidation.invalidate();
                         }
+                    }
+                    KlineWidgetEvent::FootprintSizeFit(fit) => {
+                        let composition = &self.indicators.composition;
+                        let panel_id = composition.primary_panel_id()?;
+                        if let Some((range, horizontal)) = fit {
+                            if !self.viewport.footprint_rows_fitted {
+                                self.viewport.footprint_saved_horizontal =
+                                    Some(self.viewport.horizontal_world);
+                            }
+                            self.viewport.footprint_rows_fitted = true;
+                            self.viewport.horizontal_world = horizontal;
+                            let _ = self.viewport.set_panel_range(composition, panel_id, range);
+                        } else {
+                            self.viewport.footprint_rows_fitted = false;
+                            if let Some(saved) = self.viewport.footprint_saved_horizontal.take() {
+                                self.viewport.horizontal_world = saved;
+                            }
+                            let _ = self.viewport.reset_panel_range(composition, panel_id);
+                        }
+                        self.render_invalidation.invalidate();
                     }
                     KlineWidgetEvent::PrimaryScaleModeCycleRequested => {
                         self.drawings.finish_pending_edit();
@@ -523,6 +606,21 @@ impl KlineChart {
         None
     }
 
+    /// Pending fetches as (label, progress fraction when known).
+    pub fn fetch_status(&self) -> Vec<(String, Option<f32>)> {
+        self.fetch
+            .pending_activity()
+            .into_iter()
+            .map(|activity| match activity {
+                fetch::FetchActivity::Kline => ("Klines".to_string(), None),
+                fetch::FetchActivity::Trades { fetched, progress } => {
+                    (format!("Trades ({fetched} fetched)"), progress)
+                }
+                fetch::FetchActivity::OpenInterest => ("Open Interest".to_string(), None),
+            })
+            .collect()
+    }
+
     pub fn view<'a>(
         &'a self,
         timezone: data::UserTimezone,
@@ -533,7 +631,7 @@ impl KlineChart {
         let theme_accents = theme.accents();
         let chart: iced::Element<'_, Message> =
             if self.data.series().iter().all(KlineSeries::is_empty) {
-                iced::widget::center(iced::widget::text("Waiting for data...").size(16)).into()
+                iced::widget::center(iced::widget::text(tr("Waiting for data...")).size(16)).into()
             } else {
                 let indicator_presentation = self
                     .indicator_presentation_context()
@@ -553,6 +651,9 @@ impl KlineChart {
                     theme,
                 )
                 .with_drawing_snapshot(drawing_snapshot)
+                .with_pro_overlays(&self.pro.annotations, self.pro.trading.as_ref())
+                .with_pro_market(&self.options.pro, &self.pro.depth)
+                .with_pro_liquidations(self.liquidations())
                 .with_candlestick_config(self.options.candlestick)
                 .with_footprint_config(self.options.footprint)
                 .with_trade_data_enabled(trade_data_enabled);
@@ -570,6 +671,7 @@ impl KlineChart {
                 let chart: iced::Element<'_, Message> = chart
                     .with_coordinate_state(self.viewport.horizontal_world, pixel_ratio)
                     .with_primary_viewport(self.viewport.primary)
+                    .with_footprint_row_fit(self.viewport.footprint_rows_fitted)
                     .with_primary_scale_inverted(self.viewport.primary_scale_inverted)
                     .with_known_plot_width(self.viewport.plot_width)
                     .with_autoscale_plot_width_offset(self.autoscale_plot_width_offset())
@@ -591,51 +693,17 @@ impl KlineChart {
             };
 
         let chart = {
-            let chart_stack = iced::widget::Stack::new()
+            let stack = iced::widget::Stack::new()
                 .width(iced::Length::Fill)
                 .height(iced::Length::Fill)
                 .push(chart)
                 .push(self.drawings.view(theme_accents).map(Message::Drawing));
-
-            let fetch_activity = self.fetch.pending_activity();
-            let fetch_activity: Option<iced::Element<'_, Message>> = if fetch_activity.is_empty() {
-                None
-            } else {
-                let mut lines = iced::widget::column![].spacing(2);
-                for activity in fetch_activity {
-                    let line = match activity {
-                        fetch::FetchActivity::Kline => "Fetching Klines...".to_string(),
-                        fetch::FetchActivity::Trades { fetched } => {
-                            format!("Fetching Trades... {fetched} fetched")
-                        }
-                        fetch::FetchActivity::OpenInterest => {
-                            "Fetching Open Interest...".to_string()
-                        }
-                    };
-                    lines = lines.push(iced::widget::text(line).size(12));
-                }
-
-                Some(
-                    iced::widget::row![
-                        iced::widget::space::horizontal(),
-                        iced::widget::opaque(
-                            iced::widget::container(lines)
-                                .style(style::chart_info_tooltip)
-                                .padding([4, 8])
-                        ),
-                    ]
-                    .padding(8)
-                    .into(),
-                )
-            };
-
-            let chart_stack = if let Some(fetch_activity) = fetch_activity {
-                chart_stack.push(fetch_activity)
-            } else {
-                chart_stack
-            };
-
-            chart_stack.clip(true).into()
+            match self.chart_confirm_popup() {
+                Some(popup) => stack.push(popup),
+                None => stack,
+            }
+            .clip(true)
+            .into()
         };
 
         let sidebar = if self.has_settings_target() {
@@ -661,6 +729,35 @@ impl KlineChart {
         .width(iced::Length::Fill)
         .height(iced::Length::Fill)
         .into()
+    }
+
+    /// Confirm / cancel card for a pending chart edit (dragged TP / SL or order).
+    fn chart_confirm_popup(&self) -> Option<iced::Element<'_, Message>> {
+        use iced::widget::{button, container, row, text};
+        let summary = self.pro.trading.as_ref()?.confirm.as_deref()?;
+        let card = container(
+            row![
+                text(summary).font(style::AZERET_MONO).size(12),
+                button(text(tr("Cancel")).size(12))
+                    .padding([3, 10])
+                    .style(|theme, status| style::button::transparent(theme, status, false))
+                    .on_press(Message::TradingChartConfirm(false)),
+                button(text(tr("Confirm")).size(12))
+                    .padding([3, 10])
+                    .on_press(Message::TradingChartConfirm(true)),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([6, 10])
+        .style(style::chart_modal);
+        Some(
+            container(card)
+                .width(iced::Length::Fill)
+                .align_x(iced::Alignment::Center)
+                .padding(iced::Padding::new(0.0).top(40.0))
+                .into(),
+        )
     }
 
     pub fn invalidate(&mut self, now: Option<Instant>) -> Option<ChartAction> {
@@ -1150,6 +1247,7 @@ impl KlineChart {
     }
 
     fn request_fetch_action(&mut self, allow_trade: bool) -> Option<Vec<FetchSpec>> {
+        self.sync_aggregate_sources();
         let horizontal_offset = self.viewport.horizontal_world.offset();
         let visible_points = self.visible_points();
         let active_indicators = self.selected_indicators();
@@ -1175,9 +1273,15 @@ impl KlineChart {
         let mut batches = input.desired_fetch_batches();
 
         if allow_trade && let Some(range) = input.desired_trade_fetch_range(base_ticker) {
+            let sources = self
+                .data
+                .aggregate_sources()
+                .iter()
+                .copied()
+                .filter(|source| crate::connector::fetcher::has_trade_history(source.exchange()));
             batches.push(FetchBatch {
                 range,
-                tickers: vec![base_ticker],
+                tickers: std::iter::once(base_ticker).chain(sources).collect(),
             });
         }
 
@@ -1366,6 +1470,63 @@ impl KlineChart {
         }
     }
 
+    fn align_automatic_tick_step(&mut self, update: &DataUpdate<'_>) {
+        if !self.tick_step_automatic || self.options.pro.auto_tick_size {
+            return;
+        }
+        let price = match update {
+            DataUpdate::HistoricalKlines {
+                klines,
+                ticker_info,
+                ..
+            } if *ticker_info == self.data.base_ticker() => {
+                klines.last().map(|kline| kline.close.to_f64())
+            }
+            DataUpdate::LiveKline {
+                ticker_info, kline, ..
+            } if **ticker_info == self.data.base_ticker() => Some(kline.close.to_f64()),
+            _ => None,
+        };
+        let Some(price) = price.filter(|price| price.is_finite() && *price > 0.0) else {
+            return;
+        };
+        let next =
+            TickMultiplier::matching_price(self.data.base_ticker().min_ticksize.as_f64(), price);
+        // One-shot default: re-aligning on live klines flipped the step near 1-2-5 boundaries.
+        self.tick_step_automatic = false;
+        self.apply_tick_multiplier(next);
+    }
+
+    pub fn auto_tick(&self) -> bool {
+        self.options.pro.auto_tick_size
+    }
+
+    pub fn disable_auto_tick(&mut self) {
+        self.options.pro.auto_tick_size = false;
+    }
+
+    pub fn enable_auto_tick(&mut self) {
+        self.tick_step_automatic = false;
+        self.options.pro.auto_tick_size = true;
+        self.render_invalidation.invalidate();
+    }
+
+    /// Rebuilds rows for a new multiplier without touching the manual/auto mode.
+    fn apply_tick_multiplier(&mut self, next: TickMultiplier) {
+        let had_points = self
+            .data
+            .base_series()
+            .is_some_and(|series| series.point_count() > 0);
+        if !self.data.set_tick_multiplier(next) {
+            return;
+        }
+        if had_points {
+            self.settings_reconfigure_pending = true;
+            self.flush_settings_update();
+        }
+        self.render_invalidation.invalidate();
+    }
+
     pub fn apply_data(&mut self, update: DataUpdate<'_>) {
         if let Some(timeframe) = update.kline_timeframe()
             && self.basis != Basis::Time(timeframe)
@@ -1374,6 +1535,7 @@ impl KlineChart {
             return;
         }
 
+        self.align_automatic_tick_step(&update);
         let trade_data_enabled = self.trade_data_enabled();
         let effect = update.apply(
             self.basis,
@@ -1488,6 +1650,15 @@ impl KlineChart {
                 self.options.candlestick = config;
                 changed.then_some(UpdatePolicy::Redraw)
             }
+            ChartCommand::SetProConfig { config } => {
+                let changed = self.options.pro != config;
+                self.options.pro = config;
+                if self.ensure_pro_scripts() {
+                    Some(UpdatePolicy::ImmediateReconfigure)
+                } else {
+                    changed.then_some(UpdatePolicy::Redraw)
+                }
+            }
             ChartCommand::ResetCandlestickSettings => {
                 let default_style = self.options.candlestick.with_default_style();
                 let config_changed = self.options.candlestick != default_style;
@@ -1538,10 +1709,12 @@ impl KlineChart {
                 self.options.footprint = default_options;
                 changed.then_some(UpdatePolicy::Redraw)
             }
-            ChartCommand::SetTickMultiplier { multiplier } => self
-                .data
-                .set_tick_multiplier(multiplier)
-                .then_some(UpdatePolicy::ImmediateReconfigure),
+            ChartCommand::SetTickMultiplier { multiplier } => {
+                self.tick_step_automatic = false;
+                self.data
+                    .set_tick_multiplier(multiplier)
+                    .then_some(UpdatePolicy::ImmediateReconfigure)
+            }
             ChartCommand::AddIndicator(kind) => {
                 let change = self.indicators.add_indicator(kind, self.basis, &self.data);
                 let (policy, fetch) = change.apply(&mut self.indicators, &self.data);
@@ -1707,6 +1880,7 @@ impl KlineChart {
         }
 
         self.options = settings.options;
+        self.options.pro.adopt_order_book();
         self.studies.restore_snapshot(settings.studies);
 
         self.reconcile_indicator_layout(true);
@@ -1770,9 +1944,69 @@ impl KlineChart {
                 .set_series_stroke_style(ticker_info, series_config.stroke_style);
         }
 
+        if self.ensure_pro_scripts() {
+            self.indicators
+                .mark_rebuild_pending(layout::IndicatorRebuildReason::IndicatorStructureChanged);
+        }
         self.indicators.allow_partial_rebuilds();
         self.refresh_indicator_presentation();
         self.render_invalidation.invalidate();
+    }
+
+    /// One-time adoption of legacy Pro names as script indicators; the names
+    /// are dropped afterwards so removing the indicator stays permanent.
+    fn ensure_pro_scripts(&mut self) -> bool {
+        let names = self.options.pro.enabled.clone();
+        self.options
+            .pro
+            .enabled
+            .retain(|name| !data::chart::kline::pro::ProConfig::is_legacy_indicator(name));
+        let mut added = false;
+        let retired = self
+            .indicators
+            .instances
+            .instances()
+            .iter()
+            .filter(|instance| {
+                data::chart::kline::pro::ProConfig::is_retired_indicator(instance.kind.id())
+            })
+            .map(|instance| instance.id)
+            .collect::<Vec<_>>();
+        for id in retired {
+            added |= self.indicators.remove_indicator_instance(id);
+        }
+        for name in names {
+            let Some(id) = data::chart::kline::pro::ProConfig::scripted_indicator_id(&name) else {
+                continue;
+            };
+            let Ok(kind) = data::chart::kline::IndicatorId::parse(id) else {
+                continue;
+            };
+            if !kind.is_registered() {
+                continue;
+            }
+            if let Some(instance) = self
+                .indicators
+                .instances
+                .instances()
+                .iter()
+                .find(|instance| instance.kind == kind)
+            {
+                let instance_id = instance.id;
+                if !self.indicators.selected_indicators().contains(&instance_id)
+                    && self.indicators.composition.add_indicator(instance_id, kind)
+                {
+                    added = true;
+                }
+                continue;
+            }
+            let change = self.indicators.add_indicator(kind, self.basis, &self.data);
+            if !matches!(change, layout::IndicatorChange::Unchanged) {
+                let _ = change.apply(&mut self.indicators, &self.data);
+                added = true;
+            }
+        }
+        added
     }
 
     pub fn apply_settings_snapshot(
@@ -1819,18 +2053,22 @@ impl KlineChart {
         self.request_fetch_action(false)
     }
 
+    pub(super) fn pro_config(&self) -> &data::chart::kline::pro::ProConfig {
+        &self.options.pro
+    }
+
     pub fn trade_data_enabled(&self) -> bool {
         self.data_requirements().trades
     }
 
     fn trade_data_setting_lock_reason(&self) -> Option<&'static str> {
         if matches!(self.basis, Basis::Tick(_)) {
-            return Some("Trade data is required for tick-based charts");
+            return Some(tr("Trade data is required for tick-based charts"));
         }
 
         self.consumer_data_requirements()
             .trades
-            .then_some("Trade data is required by an active indicator or study")
+            .then_some(tr("Trade data is required by an active indicator or study"))
     }
 
     fn consumer_data_requirements(&self) -> DataRequirements {
@@ -1844,6 +2082,14 @@ impl KlineChart {
 
     fn data_requirements(&self) -> DataRequirements {
         let mut requirements = self.consumer_data_requirements();
+        if let Basis::Time(timeframe) = self.basis {
+            requirements.open_interest |= self
+                .data
+                .base_ticker()
+                .exchange()
+                .open_interest_source_timeframe(timeframe)
+                .is_some();
+        }
         requirements.trades |= self.options.trade_data_requested || self.options.footprint.visible;
         requirements
     }
@@ -1882,11 +2128,11 @@ impl KlineChart {
 
         let prepared =
             PreparedSettings::from_snapshot(&settings.clone().normalized_preset(), self.basis)
-                .map_err(|_| "This preset must have exactly one price panel.".to_string())?;
+                .map_err(|_| tr("This preset must have exactly one price panel.").to_string())?;
         let active = prepared.composition.selected_indicators();
         if prepared.instances.instances().len() != settings.indicator_instances.len() {
             return Err(
-                "This preset contains invalid or duplicate indicator configurations.".into(),
+                tr("This preset contains invalid or duplicate indicator configurations.").into(),
             );
         }
         for instance in prepared.instances.instances() {
@@ -1932,7 +2178,7 @@ impl KlineChart {
         SettingsSnapshot {
             primary_scale_inverted: self.viewport.primary_scale_inverted,
             primary_series_style: self.primary_series_style(),
-            options: self.options,
+            options: self.options.clone(),
             panels: self
                 .indicators
                 .composition
@@ -1948,8 +2194,60 @@ impl KlineChart {
         }
     }
 
+    /// Pro: picked sources quoting this chart's coin, while venue aggregation is on.
+    fn aggregate_peers(&self) -> Vec<TickerInfo> {
+        let base = self.data.base_ticker();
+        if !self.options.pro.aggregate_venues || !self.basis.is_time() {
+            return Vec::new();
+        }
+        self.options
+            .pro
+            .aggregate_sources
+            .iter()
+            .copied()
+            .filter(|source| {
+                source.ticker != base.ticker
+                    && exchange::directory::same_asset(source.ticker, base.ticker)
+            })
+            .collect()
+    }
+
+    /// Pro: sources the ticker selector should manage; `None` when aggregation is off.
+    pub fn aggregate_selection(&self) -> Option<Vec<TickerInfo>> {
+        (self.options.pro.aggregate_venues && self.basis.is_time()).then(|| self.aggregate_peers())
+    }
+
+    /// Pro: adds or removes one aggregation source.
+    pub fn set_aggregate_source(&mut self, source: TickerInfo, add: bool) {
+        let mut config = self.options.pro.clone();
+        config
+            .aggregate_sources
+            .retain(|picked| picked.ticker != source.ticker);
+        if add && source.ticker != self.data.base_ticker().ticker {
+            config.aggregate_sources.push(source);
+        }
+        // The reload happens in `request_fetch_action`, same as toggling aggregation.
+        let _ = self.apply_command(ChartCommand::SetProConfig { config });
+    }
+
+    /// A changed source set invalidates merged order flow: reload like a basis change.
+    // ponytail: full reload even when sources are only added; refetch just the new sources' history if reloads get annoying.
+    fn sync_aggregate_sources(&mut self) {
+        if !self.data.set_aggregate_sources(
+            self.aggregate_peers(),
+            self.options.pro.aggregate_basis_adjust,
+        ) {
+            return;
+        }
+        self.data.reset_for_basis(self.basis, false);
+        self.fetch.rebuild_handlers(&self.data.selected_tickers());
+        self.indicators
+            .mark_rebuild_pending(IndicatorRebuildReason::BasisChanged);
+        self.render_invalidation.invalidate();
+    }
+
     pub fn desired_streams(&self) -> Vec<StreamKind> {
-        match self.basis {
+        let mut streams = match self.basis {
             Basis::Time(timeframe) => {
                 let mut streams = Vec::new();
 
@@ -1957,6 +2255,11 @@ impl KlineChart {
                     streams.push(StreamKind::Trades {
                         ticker_info: self.data.base_ticker(),
                     });
+                    streams.extend(
+                        self.aggregate_peers()
+                            .into_iter()
+                            .map(|ticker_info| StreamKind::Trades { ticker_info }),
+                    );
                 }
                 streams.extend(self.data.selected_tickers().into_iter().map(|ticker_info| {
                     StreamKind::Kline {
@@ -1971,7 +2274,17 @@ impl KlineChart {
             Basis::Tick(_) => vec![StreamKind::Trades {
                 ticker_info: self.data.base_ticker(),
             }],
+        };
+        let ticker_info = self.data.base_ticker();
+        streams.push(StreamKind::Depth {
+            ticker_info,
+            depth_aggr: exchange::adapter::StreamTicksize::Client,
+            push_freq: exchange::PushFrequency::default(),
+        });
+        if ticker_info.is_perps() {
+            streams.push(StreamKind::Liquidations { ticker_info });
         }
+        streams
     }
 
     pub fn serializable_config(&self) -> persisted::Config {
@@ -2068,6 +2381,9 @@ pub enum ChartCommand {
 
     SetCandlestickConfig {
         config: CandlestickConfig,
+    },
+    SetProConfig {
+        config: data::chart::kline::pro::ProConfig,
     },
     ResetCandlestickSettings,
     SetCandlestickMark {

@@ -4,6 +4,7 @@ use crate::{
     style::{Icon, icon_text},
     widget::button_with_tooltip,
 };
+use data::i18n::tr;
 use data::sidebar;
 
 use iced::{
@@ -135,7 +136,7 @@ impl Sidebar {
     fn nav_buttons(
         &self,
         is_table_open: bool,
-        audio_volume: Option<f32>,
+        _audio_volume: Option<f32>,
         tooltip_position: TooltipPosition,
     ) -> iced::widget::Column<'_, Message> {
         let settings_modal_button = {
@@ -185,16 +186,12 @@ impl Sidebar {
         let audio_btn = {
             let is_active = self.is_menu_active(sidebar::Menu::Audio);
 
-            let icon = match audio_volume.unwrap_or(0.0) {
-                v if v >= 40.0 => Icon::SpeakerHigh,
-                v if v > 0.0 => Icon::SpeakerLow,
-                _ => Icon::SpeakerOff,
-            };
-
             button_with_tooltip(
-                icon_text(icon, 14).width(24).align_x(Alignment::Center),
+                crate::style::lucide_icon_text(crate::style::LucideIcon::Bell, 14)
+                    .width(24)
+                    .align_x(Alignment::Center),
                 Message::ToggleSidebarMenu(Some(sidebar::Menu::Audio)),
-                None,
+                Some(tr("Alerts and audio")),
                 tooltip_position,
                 move |theme, status| crate::style::button::transparent(theme, status, is_active),
             )

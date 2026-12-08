@@ -1,4 +1,5 @@
 use crate::style;
+use data::i18n::tr;
 use data::panel::ladder::{ChaseTracker, Config, GroupedDepth, Side, TradeStore};
 use exchange::Trade;
 use exchange::unit::qty::Qty;
@@ -66,7 +67,8 @@ impl Ladder {
 
     pub fn view<'a>(&'a self, _timezone: data::UserTimezone) -> Element<'a, Message> {
         if self.is_empty() {
-            return center(text("Waiting for data...").size(crate::style::text_size::TITLE)).into();
+            return center(text(tr("Waiting for data...")).size(crate::style::text_size::TITLE))
+                .into();
         }
 
         container(
@@ -155,6 +157,31 @@ impl Ladder {
 
     pub fn last_update(&self) -> Instant {
         self.last_tick
+    }
+
+    pub(crate) fn alert_observation(
+        &self,
+        pane_id: uuid::Uuid,
+    ) -> Option<crate::alerts::Observation> {
+        let bid = self.best_price(Side::Bid)?.to_f64();
+        let ask = self.best_price(Side::Ask)?.to_f64();
+        let volume = self
+            .orderbook
+            .iter()
+            .flat_map(|book| book.orders.values())
+            .map(|quantity| quantity.to_f64())
+            .sum();
+        Some(crate::alerts::Observation {
+            pane_id,
+            price: (bid + ask) / 2.0,
+            volume,
+            reference_volume: None,
+            market_time_ms: self.last_exchange_ts_ms?.as_u64(),
+        })
+    }
+
+    pub(crate) fn ticker_info(&self) -> TickerInfo {
+        self.ticker_info
     }
 
     fn grouped_asks(&self) -> &BTreeMap<Price, Qty> {

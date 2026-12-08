@@ -14,6 +14,7 @@ use crate::{
     widget::toast::Toast,
     window::{self, PixelRatio, Window},
 };
+use data::i18n::tr;
 use data::{
     UserTimezone,
     chart::kline::{ChartSettings, indicators::manifest},
@@ -40,6 +41,10 @@ use std::{collections::HashMap, time::Instant, vec};
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Trading(uuid::Uuid, crate::trading::Message),
+    TradingLevelDragged(uuid::Uuid, crate::trading::TradingLineId, f64, bool),
+    /// Confirm (`true`) or cancel a chart edit from the popup on chart `source`.
+    TradingChartConfirm(uuid::Uuid, bool),
     Pane(window::Id, pane::Message),
     SavePopoutSpecs(HashMap<window::Id, WindowSpec>),
     ErrorOccurred(Option<uuid::Uuid>, DashboardError),
@@ -75,6 +80,7 @@ impl Default for Dashboard {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    Ai(crate::ai::Message),
     OpenUrlRequested(String),
     OpenNetworkSettings,
     Notification(Toast),
@@ -91,7 +97,402 @@ pub enum Event {
     IndicatorCatalog(manifest::Message),
 }
 
+fn market_label(market: exchange::adapter::MarketKind) -> &'static str {
+    match market {
+        exchange::adapter::MarketKind::Spot => "SPOT",
+        exchange::adapter::MarketKind::LinearPerps => "PERP",
+        exchange::adapter::MarketKind::InversePerps => "INVERSE PERP",
+    }
+}
+
+/// Charts with the same symbol, venue and timeframe get their link group,
+/// then a running number, so the picker can tell them apart.
+fn number_duplicate_labels(mut labels: Vec<(&mut String, Option<data::layout::pane::LinkGroup>)>) {
+    for pass in 0..2 {
+        let names: Vec<String> = labels.iter().map(|(label, _)| label.to_string()).collect();
+        let mut seen: Vec<&String> = Vec::new();
+        for (index, (label, group)) in labels.iter_mut().enumerate() {
+            let name = &names[index];
+            if names.iter().filter(|other| *other == name).count() < 2 {
+                continue;
+            }
+            seen.push(name);
+            match (pass, group) {
+                (0, Some(group)) => {
+                    label.push_str(&format!(" · {} {group}", crate::i18n::tr("Link")))
+                }
+                (0, None) => {}
+                _ => label.push_str(&format!(
+                    " #{}",
+                    seen.iter().filter(|n| **n == name).count()
+                )),
+            }
+        }
+    }
+}
+
 impl Dashboard {
+    pub fn analysis_sources(&self, main_window: window::Id) -> Vec<crate::ai::ChartSource> {
+        let ai_group = self.iter_all_panes(main_window).find_map(|(_, _, state)| {
+            matches!(&state.content, pane::Content::AiAnalysis)
+                .then_some(state.link_group)
+                .flatten()
+        });
+        let mut sources = self
+            .iter_all_panes(main_window)
+            .filter_map(|(_, _, state)| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } if ai_group.is_none() || state.link_group == ai_group => {
+                    let ticker_info = chart.base_ticker_info();
+                    let (symbol, market) = ticker_info.ticker.display_symbol_and_type();
+                    Some((
+                        state.link_group,
+                        crate::ai::ChartSource {
+                            pane_id: state.unique_id(),
+                            label: format!(
+                                "{symbol} {} · {:?} · {}",
+                                market_label(market),
+                                ticker_info.exchange().venue(),
+                                chart.basis()
+                            ),
+                            symbol: ticker_info.ticker.to_string(),
+                            venue: format!("{:?}", ticker_info.exchange()),
+                            basis: chart.basis().to_string(),
+                        },
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        number_duplicate_labels(
+            sources
+                .iter_mut()
+                .map(|(group, source)| (&mut source.label, *group))
+                .collect(),
+        );
+        sources.into_iter().map(|(_, source)| source).collect()
+    }
+
+    pub fn trading_sources(&self, main_window: window::Id) -> Vec<crate::trading::ChartSource> {
+        let mut sources: Vec<crate::trading::ChartSource> = self
+            .iter_all_panes(main_window)
+            .filter_map(|(_, _, state)| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } => {
+                    let (symbol, market) =
+                        chart.base_ticker_info().ticker.display_symbol_and_type();
+                    let (market_latency_ms, best_bid, best_ask) = chart.trading_market_info();
+                    Some(crate::trading::ChartSource {
+                        pane_id: state.unique_id(),
+                        link_group: state.link_group,
+                        binance_usdm: chart.base_ticker_info().exchange().venue()
+                            == exchange::adapter::Venue::Binance
+                            && chart.base_ticker_info().market_type()
+                                == exchange::adapter::MarketKind::LinearPerps,
+                        label: format!(
+                            "{symbol} {} · {:?} · {}",
+                            market_label(market),
+                            chart.base_ticker_info().exchange().venue(),
+                            chart.basis()
+                        ),
+                        symbol,
+                        min_tick: chart.base_ticker_info().min_ticksize.as_f64(),
+                        min_qty: chart.base_ticker_info().min_qty.as_f64(),
+                        // Only a live price: at startup the chart may still show
+                        // cached candles, and an old close would fill simulated
+                        // stop / take-profit orders at a price that never traded.
+                        latest_price: chart
+                            .alert_observation(state.unique_id())
+                            .filter(|value| {
+                                let interval = match chart.basis() {
+                                    data::chart::Basis::Time(timeframe) => {
+                                        timeframe.to_milliseconds()
+                                    }
+                                    data::chart::Basis::Tick(_) => 0,
+                                };
+                                value.market_time_ms + interval + 60_000
+                                    >= exchange::UnixMs::now().as_u64()
+                            })
+                            .map(|value| value.price),
+                        market_latency_ms,
+                        best_bid,
+                        best_ask,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        number_duplicate_labels(
+            sources
+                .iter_mut()
+                .map(|source| (&mut source.label, source.link_group))
+                .collect(),
+        );
+        sources
+    }
+
+    pub fn sync_trading(&mut self, main_window: window::Id, proxy: Option<exchange::proxy::Proxy>) {
+        let sources = self.trading_sources(main_window);
+        self.iter_all_panes_mut(main_window)
+            .for_each(|(_, _, state)| {
+                let link_group = state.link_group;
+                if let Some(trader) = state.trader_mut() {
+                    trader.set_proxy(proxy.clone());
+                    trader.set_chart_sources(
+                        sources
+                            .iter()
+                            .filter(|source| {
+                                link_group.is_none() || source.link_group == link_group
+                            })
+                            .cloned()
+                            .collect(),
+                    );
+                }
+            });
+        self.sync_trading_overlays(main_window);
+    }
+
+    pub fn tick_trading(&mut self, main_window: window::Id, now: Instant) -> Task<Message> {
+        Task::batch(
+            self.iter_all_panes_mut(main_window)
+                .filter_map(|(_, _, state)| {
+                    let pane_id = state.unique_id();
+                    let task = state.trader_mut()?.tick(now);
+                    Some(task.map(move |message| Message::Trading(pane_id, message)))
+                }),
+        )
+    }
+
+    fn update_trading(
+        &mut self,
+        main_window: window::Id,
+        pane_id: uuid::Uuid,
+        message: crate::trading::Message,
+    ) -> Task<Message> {
+        self.get_mut_pane_state_by_uuid(main_window, pane_id)
+            .and_then(pane::State::trader_mut)
+            .map(|trader| {
+                trader
+                    .update(message)
+                    .map(move |message| Message::Trading(pane_id, message))
+            })
+            .unwrap_or_else(Task::none)
+    }
+
+    fn update_trading_level(
+        &mut self,
+        main_window: window::Id,
+        source: uuid::Uuid,
+        id: crate::trading::TradingLineId,
+        price: f64,
+        finished: bool,
+    ) -> Task<Message> {
+        Task::batch(
+            self.iter_all_panes_mut(main_window)
+                .filter_map(|(_, _, state)| {
+                    let pane_id = state.unique_id();
+                    let trader = state.trader_mut()?;
+                    trader.accepts_chart_drag(source).then(|| {
+                        trader
+                            .update(crate::trading::Message::ChartLevelDragged(
+                                id, price, finished,
+                            ))
+                            .map(move |message| Message::Trading(pane_id, message))
+                    })
+                }),
+        )
+    }
+
+    fn sync_trading_overlays(&mut self, main_window: window::Id) {
+        let overlays = self
+            .iter_all_panes(main_window)
+            .filter_map(|(_, _, state)| state.trader())
+            .flat_map(|trader| trader.overlay_targets())
+            .collect::<HashMap<_, _>>();
+        self.iter_all_panes_mut(main_window)
+            .for_each(|(_, _, state)| {
+                let pane_id = state.unique_id();
+                if let pane::Content::Kline {
+                    chart: Some(chart), ..
+                } = &mut state.content
+                {
+                    chart.set_trading_overlay(overlays.get(&pane_id).cloned().flatten());
+                }
+            });
+    }
+
+    pub fn alert_sources(
+        &self,
+        main_window: window::Id,
+        layout_id: uuid::Uuid,
+    ) -> Vec<crate::alerts::Source> {
+        let charts = self
+            .iter_all_panes(main_window)
+            .filter_map(|(_, _, state)| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } => {
+                    let ticker = chart.base_ticker_info().ticker.to_string();
+                    let kind = "Kline";
+                    let basis = chart.basis().to_string();
+                    Some((
+                        chart.base_ticker_info(),
+                        crate::alerts::Source {
+                            key: format!("{ticker}|{basis}|{kind}"),
+                            label: format!("{ticker} | {basis} | {kind}"),
+                            layout_id,
+                            pane_id: state.unique_id(),
+                            ai_source_pane: Some(state.unique_id()),
+                        },
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut sources = charts
+            .iter()
+            .map(|(_, source)| source.clone())
+            .collect::<Vec<_>>();
+        sources.extend(
+            self.iter_all_panes(main_window)
+                .filter_map(|(_, _, state)| {
+                    let pane::Content::Ladder(Some(ladder)) = &state.content else {
+                        return None;
+                    };
+                    let ticker_info = ladder.ticker_info();
+                    let ticker = ticker_info.ticker.to_string();
+                    let ai_source_pane = charts
+                        .iter()
+                        .find(|(chart_ticker, _)| *chart_ticker == ticker_info)
+                        .map(|(_, source)| source.pane_id);
+                    Some(crate::alerts::Source {
+                        key: format!("{ticker}|DOM"),
+                        label: format!("{ticker} | DOM"),
+                        layout_id,
+                        pane_id: state.unique_id(),
+                        ai_source_pane,
+                    })
+                }),
+        );
+        sources
+    }
+
+    pub fn alert_observations(&self, main_window: window::Id) -> Vec<crate::alerts::Observation> {
+        self.iter_all_panes(main_window)
+            .filter_map(|(_, _, state)| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } => chart.alert_observation(state.unique_id()),
+                pane::Content::Ladder(Some(ladder)) => ladder.alert_observation(state.unique_id()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn set_ai_annotation(
+        &mut self,
+        main_window: window::Id,
+        source_pane: uuid::Uuid,
+        annotation: crate::ai::ChartAnnotation,
+    ) {
+        if let Some(state) = self.get_mut_pane_state_by_uuid(main_window, source_pane)
+            && let pane::Content::Kline {
+                chart: Some(chart), ..
+            } = &mut state.content
+        {
+            chart.set_ai_annotation(annotation);
+        }
+    }
+
+    pub(crate) fn clear_ai_annotations(&mut self, main_window: window::Id) {
+        self.iter_all_panes_mut(main_window)
+            .for_each(|(_, _, state)| {
+                if let pane::Content::Kline {
+                    chart: Some(chart), ..
+                } = &mut state.content
+                {
+                    chart.clear_ai_annotation();
+                }
+            });
+    }
+
+    pub fn analysis_snapshot(
+        &self,
+        main_window: window::Id,
+        source_pane: Option<uuid::Uuid>,
+        short_bars: usize,
+        long_bars: usize,
+        exclude_current_bar: bool,
+    ) -> Option<Result<crate::ai::AnalysisBundle, String>> {
+        let selected = source_pane.and_then(|source_pane| {
+            self.iter_all_panes(main_window).find_map(|(_, _, state)| {
+                (state.unique_id() == source_pane)
+                    .then_some(match &state.content {
+                        pane::Content::Kline {
+                            chart: Some(chart), ..
+                        } => Some(chart),
+                        _ => None,
+                    })
+                    .flatten()
+            })
+        });
+        if source_pane.is_some() && selected.is_none() {
+            return Some(Err(tr(
+                "The selected source pane is no longer in the active layout. Refresh sources.",
+            )
+            .to_string()));
+        }
+        let focused = self.focus.and_then(|(window, pane)| {
+            self.get_pane(main_window, window, pane)
+                .and_then(|state| match &state.content {
+                    pane::Content::Kline {
+                        chart: Some(chart), ..
+                    } => Some(chart),
+                    _ => None,
+                })
+        });
+
+        let primary_chart = selected.or(focused).or_else(|| {
+            self.iter_all_panes(main_window)
+                .find_map(|(_, _, state)| match &state.content {
+                    pane::Content::Kline {
+                        chart: Some(chart), ..
+                    } => Some(chart),
+                    _ => None,
+                })
+        })?;
+        let primary =
+            match primary_chart.market_snapshot(short_bars, long_bars, exclude_current_bar) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return Some(Err(error)),
+            };
+        let mut higher_timeframe_contexts = self
+            .iter_all_panes(main_window)
+            .filter_map(|(_, _, state)| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } if !std::ptr::eq(chart, primary_chart) => Some(chart),
+                _ => None,
+            })
+            .filter_map(|chart| chart.market_snapshot(20, long_bars.min(60), false).ok())
+            .filter(|snapshot| {
+                snapshot.symbol == primary.symbol
+                    && snapshot.venue == primary.venue
+                    && snapshot.basis != primary.basis
+                    && snapshot.timeframe_ms > primary.timeframe_ms
+            })
+            .collect::<Vec<_>>();
+        higher_timeframe_contexts.sort_by_key(|snapshot| snapshot.timeframe_ms);
+        higher_timeframe_contexts.truncate(3);
+
+        Some(Ok(crate::ai::AnalysisBundle {
+            primary,
+            higher_timeframe_contexts,
+        }))
+    }
+
     pub fn from_config(
         panes: Configuration<pane::State>,
         popout_windows: Vec<(Configuration<pane::State>, WindowSpec)>,
@@ -162,6 +563,38 @@ impl Dashboard {
         chart_resources: &SharedChartResources,
     ) -> (Task<Message>, Option<Event>) {
         match message {
+            Message::Trading(pane, message) => {
+                let task = self.update_trading(main_window.id, pane, message);
+                self.sync_trading_overlays(main_window.id);
+                return (task, None);
+            }
+            Message::TradingLevelDragged(source, id, price, finished) => {
+                let task = self.update_trading_level(main_window.id, source, id, price, finished);
+                self.sync_trading_overlays(main_window.id);
+                return (task, None);
+            }
+            Message::TradingChartConfirm(source, confirm) => {
+                let message = if confirm {
+                    crate::trading::Message::ConfirmAction
+                } else {
+                    crate::trading::Message::CancelAction
+                };
+                let task = Task::batch(
+                    self.iter_all_panes_mut(main_window.id)
+                        .filter_map(|(_, _, state)| {
+                            let pane_id = state.unique_id();
+                            let trader = state.trader_mut()?;
+                            trader.accepts_chart_drag(source).then(|| {
+                                trader
+                                    .update(message.clone())
+                                    .map(move |message| Message::Trading(pane_id, message))
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                self.sync_trading_overlays(main_window.id);
+                return (task, None);
+            }
             Message::SavePopoutSpecs(specs) => {
                 for (window_id, new_spec) in specs {
                     if let Some((_, spec)) = self.popout.get_mut(&window_id) {
@@ -276,7 +709,10 @@ impl Dashboard {
                                 state.link_group = group;
                                 state.modal = None;
 
-                                if let Some(ticker_info) = maybe_ticker_info
+                                if !matches!(
+                                    state.content,
+                                    pane::Content::AiAnalysis | pane::Content::Trading(_)
+                                ) && let Some(ticker_info) = maybe_ticker_info
                                     && state.stream_pair() != Some(ticker_info)
                                 {
                                     Some((ticker_info, state.content.kind()))
@@ -401,6 +837,49 @@ impl Dashboard {
 
     fn set_focus(&mut self, window: window::Id, pane: pane_grid::Pane) {
         self.focus = Some((window, pane));
+    }
+
+    /// Focuses the pane so sidebar-style ticker switches target it; returns its market.
+    pub(crate) fn focus_pane_by_uuid(
+        &mut self,
+        main_window: window::Id,
+        uuid: uuid::Uuid,
+    ) -> Option<TickerInfo> {
+        let (window, pane, ticker_info) = self
+            .iter_all_panes(main_window)
+            .find(|(_, _, state)| state.unique_id() == uuid)
+            .map(|(window, pane, state)| (window, pane, state.stream_pair()))?;
+        self.set_focus(window, pane);
+        ticker_info
+    }
+
+    /// Trading panel that can trade `symbol` (any panel when `None`).
+    pub(crate) fn trader_mut(
+        &mut self,
+        main_window: window::Id,
+        symbol: Option<&str>,
+    ) -> Option<&mut crate::trading::Trader> {
+        self.iter_all_panes_mut(main_window)
+            .filter_map(|(_, _, state)| state.trader_mut())
+            .find(|trader| symbol.is_none_or(|symbol| trader.trades_symbol(symbol)))
+    }
+
+    /// Changes a chart's timeframe like the pane's stream modal does.
+    pub(crate) fn set_pane_basis(
+        &mut self,
+        data_sources: &DataSources,
+        main_window: window::Id,
+        uuid: uuid::Uuid,
+        basis: data::chart::Basis,
+    ) -> Option<Task<Message>> {
+        let (window, pane, effect) = self
+            .iter_all_panes_mut(main_window)
+            .find(|(_, _, state)| state.unique_id() == uuid)
+            .map(|(window, pane, state)| (window, pane, state.apply_basis(basis)))?;
+        Some(
+            self.dispatch_pane_effect(effect, main_window, window, pane, data_sources)
+                .0,
+        )
     }
 
     pub fn clear_focus(&mut self) {
@@ -567,6 +1046,7 @@ impl Dashboard {
         timezone: UserTimezone,
         pixel_ratio: PixelRatio,
         theme: &'a ThemeState,
+        ai_agent: &'a crate::ai::Agent,
         chart_resources: &'a SharedChartResources,
     ) -> Element<'a, Message> {
         let pane_grid: Element<_> = PaneGrid::new(&self.panes, |id, pane, maximized| {
@@ -582,6 +1062,7 @@ impl Dashboard {
                 pixel_ratio,
                 tickers_table,
                 theme,
+                ai_agent,
                 chart_resources,
             )
         })
@@ -604,6 +1085,7 @@ impl Dashboard {
         timezone: UserTimezone,
         pixel_ratio: PixelRatio,
         theme: &'a ThemeState,
+        ai_agent: &'a crate::ai::Agent,
         chart_resources: &'a SharedChartResources,
     ) -> Element<'a, Message> {
         if let Some((state, _)) = self.popout.get(&window) {
@@ -621,6 +1103,7 @@ impl Dashboard {
                         pixel_ratio,
                         tickers_table,
                         theme,
+                        ai_agent,
                         chart_resources,
                     )
                 })
@@ -1009,6 +1492,25 @@ impl Dashboard {
         }
     }
 
+    pub fn ingest_liquidations(
+        &mut self,
+        stream: &StreamKind,
+        liquidations: &[exchange::Liquidation],
+        main_window: window::Id,
+    ) -> Task<Message> {
+        self.iter_all_panes_mut(main_window)
+            .for_each(|(_, _, state)| {
+                if state.matches_stream(stream)
+                    && let pane::Content::Kline {
+                        chart: Some(chart), ..
+                    } = &mut state.content
+                {
+                    chart.insert_liquidations(liquidations);
+                }
+            });
+        Task::none()
+    }
+
     pub fn ingest_live_trades(
         &mut self,
         stream: &StreamKind,
@@ -1054,10 +1556,13 @@ impl Dashboard {
         main_window: window::Id,
     ) -> Task<Message> {
         let mut tasks = vec![];
+        let mut streams_changed = false;
 
         let mut tick_state =
             |window: window::Id, pane_id: pane_grid::Pane, state: &mut pane::State| {
                 let (action, indicator_task) = state.tick(now, pane_id);
+                // Pro: venue aggregation can gain sources once ticker metadata loads.
+                streams_changed |= state.sync_kline_streams();
                 match action {
                     Some(pane::Action::Chart(action)) => match action {
                         pane::ChartAction::RequestFetch(reqs) => {
@@ -1104,6 +1609,9 @@ impl Dashboard {
             }
         }
 
+        if streams_changed {
+            tasks.push(self.refresh_streams(main_window));
+        }
         Task::batch(tasks)
     }
 
@@ -1142,9 +1650,11 @@ impl Dashboard {
         }
     }
 
-    pub fn market_subscriptions(&self, handles: &AdapterHandles) -> Subscription<exchange::Event> {
-        let unique_streams = self
-            .streams
+    pub fn market_subscriptions(
+        streams: &UniqueStreams,
+        handles: &AdapterHandles,
+    ) -> Subscription<exchange::Event> {
+        let unique_streams = streams
             .combined_used()
             .flat_map(|(exchange, specs)| {
                 let mut subs = vec![];
@@ -1198,6 +1708,18 @@ impl Dashboard {
                     }
                 }
 
+                for ticker in &specs.liquidation {
+                    let config = StreamConfig::new(
+                        vec![*ticker],
+                        exchange,
+                        None,
+                        PushFrequency::ServerDefault,
+                    );
+                    let data = (handles.clone(), config);
+                    subs.push(Subscription::run_with(data, |data| {
+                        data.0.liquidation_stream(&data.1)
+                    }));
+                }
                 if !specs.kline.is_empty() {
                     let kline_subs = specs
                         .kline
@@ -1301,6 +1823,18 @@ impl Dashboard {
         data_sources: &DataSources,
     ) -> (Task<Message>, Option<Event>) {
         match effect {
+            Some(pane::Effect::Ai(message)) => (Task::none(), Some(Event::Ai(message))),
+            Some(pane::Effect::Trading(pane, message)) => {
+                (Task::done(Message::Trading(pane, message)), None)
+            }
+            Some(pane::Effect::TradingLevelDragged(source, id, price, finished)) => (
+                Task::done(Message::TradingLevelDragged(source, id, price, finished)),
+                None,
+            ),
+            Some(pane::Effect::TradingChartConfirm(source, confirm)) => (
+                Task::done(Message::TradingChartConfirm(source, confirm)),
+                None,
+            ),
             Some(pane::Effect::RefreshStreams) => (self.refresh_streams(main_window), None),
             Some(pane::Effect::RequestFetch(requests)) => (
                 self.request_fetch(main_window, window, pane, requests, data_sources),
@@ -1387,5 +1921,27 @@ impl From<fetcher::FetchUpdate> for Message {
                 req_id,
             } => Message::ErrorOccurred(Some(pane_id), DashboardError::Fetch(error, req_id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::number_duplicate_labels;
+    use data::layout::pane::LinkGroup;
+
+    #[test]
+    fn duplicate_chart_labels_get_link_group_then_number() {
+        let mut labels = ["A", "A", "A", "B"].map(String::from);
+        let [a, b, c, d] = &mut labels;
+        number_duplicate_labels(vec![
+            (a, Some(LinkGroup::A)),
+            (b, None),
+            (c, None),
+            (d, None),
+        ]);
+        assert_eq!(labels[0], "A · Link 1");
+        assert_eq!(labels[1], "A #1");
+        assert_eq!(labels[2], "A #2");
+        assert_eq!(labels[3], "B");
     }
 }

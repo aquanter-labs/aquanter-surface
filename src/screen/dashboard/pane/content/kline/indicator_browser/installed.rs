@@ -9,6 +9,7 @@ use data::chart::kline::{
     IndicatorUnsupportedReason, KlineStudy, StudyDataSource,
     indicators::{IndicatorInputSource, all_indicators, declared_input_requirements},
 };
+use data::i18n::tr;
 use iced::{
     Alignment, Element, Length,
     widget::{button, column, container, row, scrollable, space, text_input, tooltip::Position},
@@ -102,18 +103,18 @@ impl IndicatorInputGroup {
         }
     }
 
-    const fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Candles => "Candles",
-            Self::CandlesOrTrades => "Candles or trades",
-            Self::CandlesAndTrades => "Candles + trades",
-            Self::Trades => "Trades",
+            Self::Candles => tr("Candles"),
+            Self::CandlesOrTrades => tr("Candles or trades"),
+            Self::CandlesAndTrades => tr("Candles + trades"),
+            Self::Trades => tr("Trades"),
             Self::OpenInterest => "OI",
-            Self::CandlesAndOi => "Candles + OI",
-            Self::CandlesOrTradesAndOi => "Candles or trades + OI",
-            Self::TradesAndOi => "Trades + OI",
-            Self::CandlesTradesAndOi => "Candles + trades + OI",
-            Self::NoExternalData => "No external data",
+            Self::CandlesAndOi => tr("Candles + OI"),
+            Self::CandlesOrTradesAndOi => tr("Candles or trades + OI"),
+            Self::TradesAndOi => tr("Trades + OI"),
+            Self::CandlesTradesAndOi => tr("Candles + trades + OI"),
+            Self::NoExternalData => tr("No external data"),
         }
     }
 }
@@ -190,9 +191,10 @@ impl ViewState {
             .filter(|available| self.matches_query(&available.study.to_string()))
             .collect();
 
-        let available_column = available_column(available_indicators, available_studies);
+        let pro_group = pro_group_view(chart, self);
+        let available_column = available_column(available_indicators, available_studies, pro_group);
 
-        let search = text_input("Search indicators and studies...", self.search_query())
+        let search = text_input(tr("Search indicators and studies..."), self.search_query())
             .style(|theme, status| style::validated_text_input(theme, status, true))
             .on_input(BrowserMessage::SearchChanged)
             .id(self.search_box_id())
@@ -202,12 +204,15 @@ impl ViewState {
         let scrollable = scrollable::Scrollable::with_direction(
             available_column,
             scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new().width(4).scroller_width(4),
+                scrollable::Scrollbar::new()
+                    .width(4)
+                    .scroller_width(4)
+                    .spacing(4),
             ),
         )
         .id(self.scroll_id())
         .height(Length::Fill)
-        .style(style::scroll_bar);
+        .style(style::thin_scroll_bar);
 
         container(column![search, scrollable].spacing(12))
             .width(Length::Fill)
@@ -232,8 +237,10 @@ impl ViewState {
 fn available_column(
     indicators: Vec<AvailableIndicator>,
     studies: Vec<AvailableStudy>,
+    pro_group: Option<Element<'static, BrowserMessage>>,
 ) -> Element<'static, BrowserMessage> {
-    let indicator_groups = indicator_group_views(indicators);
+    let mut indicator_groups = indicator_group_views(indicators);
+    indicator_groups.extend(pro_group);
     let study_groups = study_group_views(studies);
 
     let mut sections = Vec::with_capacity(2);
@@ -245,7 +252,7 @@ fn available_column(
     ));
     if !study_groups.is_empty() {
         sections.push(InspectorSection::new(
-            crate::widget::text::title("Studies"),
+            crate::widget::text::title(tr("Studies")),
             iced::widget::Column::with_children(study_groups)
                 .spacing(10)
                 .width(Length::Fill),
@@ -255,15 +262,69 @@ fn available_column(
     InspectorContent::new(sections).into_element()
 }
 
+/// Pro built-ins are config toggles, not catalog indicators, so they sit in their own group.
+fn pro_group_view(
+    chart: &KlineChart,
+    state: &ViewState,
+) -> Option<Element<'static, BrowserMessage>> {
+    let rows = crate::screen::dashboard::pane::content::kline::settings::pro_indicators::ITEMS
+        .iter()
+        .filter(|(_, label)| state.matches_query(label))
+        .map(|&(id, label)| pro_row(chart, id, label))
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return None;
+    }
+    Some(
+        column![
+            crate::widget::text::emphasis("Pro"),
+            iced::widget::Column::with_children(rows)
+                .spacing(2)
+                .width(Length::Fill),
+        ]
+        .padding([0, 4])
+        .spacing(4)
+        .width(Length::Fill)
+        .into(),
+    )
+}
+
+fn pro_row(
+    chart: &KlineChart,
+    id: &'static str,
+    label: &'static str,
+) -> Element<'static, BrowserMessage> {
+    let active = chart.pro_config().is_enabled(id);
+    let toggle = picker_button(
+        row![
+            iced::widget::text(label).size(crate::style::text_size::BODY),
+            space::horizontal()
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        Some(BrowserMessage::TogglePro(id)),
+        active,
+    );
+    row![
+        toggle,
+        button(icon_text(Icon::Cog, 12))
+            .style(|theme, status| style::button::transparent(theme, status, false))
+            .on_press(BrowserMessage::ConfigurePro(id)),
+    ]
+    .spacing(2)
+    .width(Length::Fill)
+    .into()
+}
+
 fn indicators_title() -> Element<'static, BrowserMessage> {
     row![
-        crate::widget::text::title("Indicators"),
+        crate::widget::text::title(tr("Indicators")),
         space::horizontal(),
         iced::widget::tooltip(
             button(crate::widget::text::title("+"))
                 .style(|theme, status| style::button::transparent(theme, status, false))
                 .on_press(BrowserMessage::OpenCatalog),
-            container(iced::widget::text("Get more indicators"))
+            container(iced::widget::text(tr("Get more indicators")))
                 .style(style::tooltip)
                 .padding(8),
             Position::Bottom,
@@ -459,10 +520,10 @@ fn study_row(
     let tooltip = match availability {
         StudyAvailability::Available => None,
         StudyAvailability::UnsupportedBasis => {
-            Some("Not available for the selected chart basis".to_owned())
+            Some(tr("Not available for the selected chart basis").to_owned())
         }
         StudyAvailability::RequiresTradeData => {
-            Some("Enable trade data to use this study".to_owned())
+            Some(tr("Enable trade data to use this study").to_owned())
         }
         StudyAvailability::SourceConflict(source) => Some(format!(
             "Source conflict:\n Remove active {} studies before adding this.",
@@ -475,8 +536,8 @@ fn study_row(
 
 fn source_label(source: StudyDataSource) -> &'static str {
     match source {
-        StudyDataSource::Kline => "Candles",
-        StudyDataSource::Trades => "Trades",
+        StudyDataSource::Kline => tr("Candles"),
+        StudyDataSource::Trades => tr("Trades"),
     }
 }
 

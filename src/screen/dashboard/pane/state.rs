@@ -1,5 +1,6 @@
 use super::settings::presets::{self as preset_editor, Action as PresetEditorAction};
 use crate::layout::{ChartResourcesMessage, SharedChartResources};
+use data::i18n::tr;
 use data::layout::presets::Library as PresetLibrary;
 
 use super::content::{
@@ -62,6 +63,11 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub enum Effect {
+    Ai(crate::ai::Message),
+    Trading(uuid::Uuid, crate::trading::Message),
+    TradingLevelDragged(uuid::Uuid, crate::trading::TradingLineId, f64, bool),
+    /// Confirm (`true`) or cancel a chart edit from the popup on chart `source`.
+    TradingChartConfirm(uuid::Uuid, bool),
     RefreshStreams,
     RequestFetch(Vec<FetchSpec>),
     SwitchTickersInGroup(TickerInfo),
@@ -98,6 +104,9 @@ pub enum Message {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    Ai(crate::ai::Message),
+    Trading(crate::trading::Message),
+    ProSettings,
     PresetEditor(preset_editor::Message),
     ShowModal(Modal),
     HideModal,
@@ -116,6 +125,7 @@ pub enum Event {
 pub struct State {
     preset_editor: preset_editor::State,
     inspector: Option<InspectorPage>,
+    pro_settings: bool,
     id: uuid::Uuid,
     pub modal: Option<Modal>,
     pub content: Content,
@@ -145,15 +155,67 @@ impl State {
         }
     }
 
+    /// Switches the chart basis; shared by the stream modal and MCP.
+    pub fn apply_basis(&mut self, new_basis: Basis) -> Option<Effect> {
+        let mut effect = None;
+        self.settings.selected_basis = Some(new_basis);
+
+        match &mut self.content {
+            Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
+                let saved_config = c.config;
+                **c = HeatmapShader::new(
+                    new_basis,
+                    c.tick_size(),
+                    c.ticker_info,
+                    Some(saved_config),
+                    c.indicator_config().clone(),
+                );
+
+                if let Some(stream_type) = self
+                    .streams
+                    .ready_iter_mut()
+                    .and_then(|mut it| it.find(|s| matches!(s, StreamKind::Depth { .. })))
+                    && let StreamKind::Depth {
+                        push_freq,
+                        ticker_info,
+                        ..
+                    } = stream_type
+                    && ticker_info.exchange().is_custom_push_freq()
+                {
+                    match new_basis {
+                        Basis::Time(tf) => *push_freq = exchange::PushFrequency::Custom(tf),
+                        Basis::Tick(_) => *push_freq = exchange::PushFrequency::ServerDefault,
+                    }
+                }
+
+                effect = Some(Effect::RefreshStreams);
+            }
+            Content::Kline { chart: Some(c), .. } => {
+                let action = c.apply_command(ChartCommand::SetBasis(new_basis));
+                let stream_plan_changed = self.sync_kline_streams();
+
+                if let Some(super::ChartAction::RequestFetch(fetch)) = action {
+                    effect = Some(Effect::RequestFetch(fetch));
+                } else if stream_plan_changed {
+                    effect = Some(Effect::RefreshStreams);
+                }
+            }
+            _ => {}
+        }
+        effect
+    }
+
     pub fn stream_pair(&self) -> Option<TickerInfo> {
         self.streams.find_ready_map(|stream| match stream {
             StreamKind::Kline { ticker_info, .. } => Some(*ticker_info),
             StreamKind::Depth { ticker_info, .. } => Some(*ticker_info),
-            StreamKind::Trades { ticker_info, .. } => Some(*ticker_info),
+            StreamKind::Trades { ticker_info, .. } | StreamKind::Liquidations { ticker_info } => {
+                Some(*ticker_info)
+            }
         })
     }
 
-    fn sync_kline_streams(&mut self) -> bool {
+    pub(crate) fn sync_kline_streams(&mut self) -> bool {
         let Some(desired) = (match &self.content {
             Content::Kline {
                 chart: Some(chart), ..
@@ -202,6 +264,16 @@ impl State {
             self.settings.tick_multiply = None;
         }
 
+        if matches!(
+            kind,
+            ContentKind::Starter | ContentKind::AiAnalysis | ContentKind::Trading
+        ) {
+            if self.content.kind() != kind {
+                self.content = Content::placeholder(kind);
+            }
+            self.streams = ResolvedStream::Ready(vec![]);
+            return vec![];
+        }
         let base_ticker = tickers[0];
         let prev_base_ticker = self.stream_pair();
 
@@ -310,7 +382,9 @@ impl State {
 
                     (content, streams)
                 }
-                ContentKind::Starter => unreachable!(),
+                ContentKind::Starter | ContentKind::AiAnalysis | ContentKind::Trading => {
+                    unreachable!()
+                }
             }
         };
 
@@ -375,6 +449,7 @@ impl State {
         pixel_ratio: PixelRatio,
         tickers_table: &'a TickersTable,
         theme: &'a ThemeState,
+        ai_agent: &'a crate::ai::Agent,
         chart_resources: &'a SharedChartResources,
     ) -> pane_grid::Content<'a, Message, Theme, Renderer> {
         let mut top_left_buttons = if Content::Starter == self.content {
@@ -425,9 +500,13 @@ impl State {
                 .height(widget::PANE_CONTROL_BTN_HEIGHT);
 
             top_left_buttons = top_left_buttons.push(tickers_list_btn);
-        } else if !matches!(self.content, Content::Starter) && !self.has_stream() {
+        } else if !matches!(
+            self.content,
+            Content::Starter | Content::AiAnalysis | Content::Trading(_)
+        ) && !self.has_stream()
+        {
             let content = row![
-                text("Choose a ticker")
+                text(tr("Choose a ticker"))
                     .size(crate::style::text_size::EMPHASIS)
                     .align_y(Alignment::Center)
                     .line_height(1.4)
@@ -476,7 +555,8 @@ impl State {
                         .into()
                 }
                 ResolvedStream::Ready(streams) if !streams.is_empty() => center(
-                    text("Waiting for pane initialization...").size(crate::style::text_size::TITLE),
+                    text(tr("Waiting for pane initialization..."))
+                        .size(crate::style::text_size::TITLE),
                 )
                 .into(),
                 ResolvedStream::Blocked {
@@ -509,7 +589,7 @@ impl State {
                 _ => {
                     let content = column![
                         text(kind.to_string()).size(crate::style::text_size::TITLE),
-                        text("No ticker selected").size(crate::style::text_size::SECTION)
+                        text(tr("No ticker selected")).size(crate::style::text_size::SECTION)
                     ]
                     .spacing(8)
                     .align_x(Alignment::Center);
@@ -519,7 +599,40 @@ impl State {
             }
         };
 
+        if matches!(self.content, Content::AiAnalysis | Content::Trading(_)) {
+            let settings_open = self.pro_settings;
+            top_left_buttons = top_left_buttons.push(text(self.content.to_string()));
+            top_left_buttons = top_left_buttons.push(button_with_tooltip(
+                icon_text(Icon::Cog, 14),
+                Message::PaneEvent(id, Event::ProSettings),
+                Some(tr("Panel settings")),
+                tooltip::Position::Bottom,
+                move |theme, status| style::button::modifier(theme, status, !settings_open),
+            ));
+        }
         let base = match &self.content {
+            Content::AiAnalysis => {
+                if self.pro_settings {
+                    ai_agent
+                        .settings_view()
+                        .map(move |message| Message::PaneEvent(id, Event::Ai(message)))
+                } else {
+                    ai_agent
+                        .view(timezone)
+                        .map(move |message| Message::PaneEvent(id, Event::Ai(message)))
+                }
+            }
+            Content::Trading(trader) => {
+                if self.pro_settings {
+                    trader
+                        .settings_view()
+                        .map(move |message| Message::PaneEvent(id, Event::Trading(message)))
+                } else {
+                    trader
+                        .view(timezone)
+                        .map(move |message| Message::PaneEvent(id, Event::Trading(message)))
+                }
+            }
             Content::Starter => {
                 let content_picklist =
                     pick_list(ContentKind::ALL, Some(ContentKind::Starter), move |kind| {
@@ -529,7 +642,7 @@ impl State {
                 let base: Element<_> = widget::toast::Manager::new(
                     center(
                         column![
-                            text("Choose a view to get started")
+                            text(tr("Choose a view to get started"))
                                 .size(crate::style::text_size::TITLE),
                             content_picklist
                         ]
@@ -574,6 +687,7 @@ impl State {
                         modifier,
                         ModifierKind::Orderbook(basis, tick_multiply),
                         exchange,
+                        None,
                     );
 
                     top_left_buttons = top_left_buttons.push(modifiers);
@@ -602,11 +716,16 @@ impl State {
                             modifier,
                             kind,
                             Some(ticker_info.exchange()),
+                            Some(chart.auto_tick()),
                         ),
                     ]
                     .spacing(4);
 
                     top_left_buttons = top_left_buttons.push(modifiers);
+                    let fetch_status = chart.fetch_status();
+                    if !fetch_status.is_empty() {
+                        top_left_buttons = top_left_buttons.push(fetch_indicator(fetch_status));
+                    }
 
                     chart
                         .view(timezone, pixel_ratio, theme, self.inspector.is_some())
@@ -646,7 +765,8 @@ impl State {
                             tick_multiply,
                             modifier,
                             kind,
-                            exchange
+                            exchange,
+                            None,
                         ),
                     ]
                     .spacing(4);
@@ -733,6 +853,11 @@ impl State {
         chart_resources: &SharedChartResources,
     ) -> Option<Effect> {
         match msg {
+            Event::Ai(message) => return Some(Effect::Ai(message)),
+            Event::Trading(message) => return Some(Effect::Trading(self.id, message)),
+            Event::ProSettings => {
+                self.pro_settings = !self.pro_settings;
+            }
             Event::PresetEditor(message) => {
                 let Content::Kline {
                     chart: Some(chart), ..
@@ -756,7 +881,12 @@ impl State {
                 self.content = Content::placeholder(kind);
                 self.settings.visual_config = None;
 
-                if !matches!(kind, ContentKind::Starter) {
+                self.streams = ResolvedStream::Ready(vec![]);
+                self.pro_settings = false;
+                if !matches!(
+                    kind,
+                    ContentKind::Starter | ContentKind::AiAnalysis | ContentKind::Trading
+                ) {
                     self.streams = ResolvedStream::waiting(vec![]);
                     let modal = Modal::MiniTickersList(MiniPanel::new());
 
@@ -804,6 +934,11 @@ impl State {
                             modal::stream::Action::TabSelected(tab) => {
                                 modifier.tab = tab;
                             }
+                            modal::stream::Action::TicksizeAuto => {
+                                if let Content::Kline { chart: Some(c), .. } = &mut self.content {
+                                    c.enable_auto_tick();
+                                }
+                            }
                             modal::stream::Action::TicksizeSelected(tm) => {
                                 modifier.update_kind_with_multiplier(tm);
                                 self.settings.tick_multiply = Some(tm);
@@ -824,6 +959,7 @@ impl State {
                                             );
                                         }
                                         Content::Kline { chart: Some(c), .. } => {
+                                            c.disable_auto_tick();
                                             let _ =
                                                 c.apply_command(ChartCommand::SetTickMultiplier {
                                                     multiplier: tm,
@@ -855,57 +991,8 @@ impl State {
                             }
                             modal::stream::Action::BasisSelected(new_basis) => {
                                 modifier.update_kind_with_basis(new_basis);
-                                self.settings.selected_basis = Some(new_basis);
-
-                                match &mut self.content {
-                                    Content::ShaderHeatmap(HeatmapContent::Active(c)) => {
-                                        let saved_config = c.config;
-                                        **c = HeatmapShader::new(
-                                            new_basis,
-                                            c.tick_size(),
-                                            c.ticker_info,
-                                            Some(saved_config),
-                                            c.indicator_config().clone(),
-                                        );
-
-                                        if let Some(stream_type) =
-                                            self.streams.ready_iter_mut().and_then(|mut it| {
-                                                it.find(|s| matches!(s, StreamKind::Depth { .. }))
-                                            })
-                                            && let StreamKind::Depth {
-                                                push_freq,
-                                                ticker_info,
-                                                ..
-                                            } = stream_type
-                                            && ticker_info.exchange().is_custom_push_freq()
-                                        {
-                                            match new_basis {
-                                                Basis::Time(tf) => {
-                                                    *push_freq = exchange::PushFrequency::Custom(tf)
-                                                }
-                                                Basis::Tick(_) => {
-                                                    *push_freq =
-                                                        exchange::PushFrequency::ServerDefault
-                                                }
-                                            }
-                                        }
-
-                                        effect = Some(Effect::RefreshStreams);
-                                    }
-                                    Content::Kline { chart: Some(c), .. } => {
-                                        let action =
-                                            c.apply_command(ChartCommand::SetBasis(new_basis));
-                                        let stream_plan_changed = self.sync_kline_streams();
-
-                                        if let Some(super::ChartAction::RequestFetch(fetch)) =
-                                            action
-                                        {
-                                            effect = Some(Effect::RequestFetch(fetch));
-                                        } else if stream_plan_changed {
-                                            effect = Some(Effect::RefreshStreams);
-                                        }
-                                    }
-                                    _ => {}
+                                if let Some(e) = self.apply_basis(new_basis) {
+                                    effect = Some(e);
                                 }
                             }
                         }
@@ -935,6 +1022,15 @@ impl State {
                     self.modal = Some(Modal::MiniTickersList(mini_panel.clone()));
 
                     let crate::modal::pane::mini_tickers_list::Action::RowSelected(sel) = action;
+                    if let (
+                        RowSelection::Add(ti) | RowSelection::Remove(ti),
+                        Content::Kline { chart: Some(c), .. },
+                    ) = (&sel, &mut self.content)
+                        && c.aggregate_selection().is_some()
+                    {
+                        c.set_aggregate_source(*ti, matches!(sel, RowSelection::Add(_)));
+                        return self.sync_kline_streams().then_some(Effect::RefreshStreams);
+                    }
                     match sel {
                         RowSelection::Add(ti) => {
                             if matches!(self.content, Content::TimeAndSales(Some(_))) {
@@ -1082,7 +1178,7 @@ impl State {
         }
 
         let title = match page {
-            InspectorPage::PaneSettings => "Pane settings".to_owned(),
+            InspectorPage::PaneSettings => tr("Pane settings").to_owned(),
             InspectorPage::Indicators => self.kline_chart()?.indicator_browser_title().to_owned(),
         };
 
@@ -1160,15 +1256,19 @@ impl State {
                     pane,
                     Event::KlineInteraction(content::kline::Message::ToggleDrawingSidebar),
                 ),
-                Some("Drawing tools"),
+                Some(tr("Drawing tools")),
                 tooltip_pos,
                 control_btn_style(chart.left_sidebar_visible()),
             ));
         }
 
         for (page, icon, label) in [
-            (InspectorPage::Indicators, Icon::ChartOutline, "Indicators"),
-            (InspectorPage::PaneSettings, Icon::Cog, "Pane settings"),
+            (
+                InspectorPage::Indicators,
+                Icon::ChartOutline,
+                tr("Indicators"),
+            ),
+            (InspectorPage::PaneSettings, Icon::Cog, tr("Pane settings")),
         ] {
             if self.supports_inspector(page) {
                 buttons = buttons.push(press_button_with_tooltip(
@@ -1186,7 +1286,7 @@ impl State {
                 buttons = buttons.push(button_with_tooltip(
                     icon_text(Icon::Popout, 12),
                     Message::Merge,
-                    Some("Merge"),
+                    Some(tr("Merge")),
                     tooltip_pos,
                     control_btn_style(is_popout),
                 ));
@@ -1194,7 +1294,7 @@ impl State {
                 buttons = buttons.push(button_with_tooltip(
                     icon_text(Icon::Popout, 12),
                     Message::Popout,
-                    Some("Pop out"),
+                    Some(tr("Pop out")),
                     tooltip_pos,
                     control_btn_style(is_popout),
                 ));
@@ -1291,20 +1391,34 @@ impl State {
                             chart: Some(chart), ..
                         },
                         _,
+                    ) if let Some(sources) = chart.aggregate_selection() => panel.view(
+                        tickers_table,
+                        Some(sources.into_iter()),
+                        self.stream_pair(),
+                        tr("Agg"),
+                    ),
+                    (
+                        Content::Kline {
+                            chart: Some(chart), ..
+                        },
+                        _,
                     ) if chart.basis().is_time() => panel.view(
                         tickers_table,
                         Some(chart.series().iter().map(|series| series.ticker_info)),
                         self.stream_pair(),
+                        tr("Add"),
                     ),
                     (Content::TimeAndSales(Some(_)), ResolvedStream::Ready(streams)) => panel.view(
                         tickers_table,
                         Some(streams.iter().map(|stream| stream.ticker_info())),
                         self.stream_pair(),
+                        tr("Add"),
                     ),
                     _ => panel.view(
                         tickers_table,
                         None::<std::iter::Empty<TickerInfo>>,
                         self.stream_pair(),
+                        tr("Add"),
                     ),
                 }
                 .map(move |msg| Message::PaneEvent(pane, Event::MiniTickersListInteraction(msg)));
@@ -1343,6 +1457,10 @@ impl State {
     }
 
     pub fn go_back(&mut self) -> bool {
+        if self.pro_settings {
+            self.pro_settings = false;
+            return true;
+        }
         if self.inspector == Some(InspectorPage::PaneSettings) && self.preset_editor.cancel() {
             return true;
         }
@@ -1388,7 +1506,7 @@ impl State {
         } = &self.content
         {
             let presets_section = crate::widget::inspector::InspectorSection::titled(
-                "Presets",
+                tr("Presets"),
                 self.preset_editor
                     .view(chart_resources.presets(), chart)
                     .map(move |message| Message::PaneEvent(pane, Event::PresetEditor(message))),
@@ -1417,7 +1535,7 @@ impl State {
     fn apply_chart_preset(&mut self, id: uuid::Uuid, presets: &PresetLibrary) -> Option<Effect> {
         let Some(preset) = presets.get(Some(id)) else {
             self.notifications
-                .push(Toast::error("This preset no longer exists."));
+                .push(Toast::error(tr("This preset no longer exists.")));
             return None;
         };
 
@@ -1460,6 +1578,12 @@ impl State {
     fn finish_kline_action(&mut self, action: Option<KlineAction>) -> Option<Effect> {
         let effect = match action {
             Some(KlineAction::RequestFetch(fetch)) => Some(Effect::RequestFetch(fetch)),
+            Some(KlineAction::TradingLineDragged(id, price, finished)) => {
+                Some(Effect::TradingLevelDragged(self.id, id, price, finished))
+            }
+            Some(KlineAction::TradingChartConfirm(confirm)) => {
+                Some(Effect::TradingChartConfirm(self.id, confirm))
+            }
             Some(KlineAction::OpenNetworkSettings) => Some(Effect::OpenNetworkSettings),
             Some(KlineAction::OpenUrl(url)) => Some(Effect::OpenUrl(url)),
             Some(KlineAction::FocusWidget(id)) => Some(Effect::FocusWidget(id)),
@@ -1560,6 +1684,20 @@ impl State {
         self.id
     }
 
+    pub fn trader(&self) -> Option<&crate::trading::Trader> {
+        match &self.content {
+            Content::Trading(trader) => Some(trader),
+            _ => None,
+        }
+    }
+
+    pub fn trader_mut(&mut self) -> Option<&mut crate::trading::Trader> {
+        match &mut self.content {
+            Content::Trading(trader) => Some(trader),
+            _ => None,
+        }
+    }
+
     pub fn request_fetch(
         &mut self,
         data_sources: &DataSources,
@@ -1621,6 +1759,7 @@ impl Default for State {
         Self {
             preset_editor: preset_editor::State::default(),
             inspector: None,
+            pro_settings: false,
             id: uuid::Uuid::new_v4(),
             modal: None,
             content: Content::Starter,
@@ -1650,7 +1789,7 @@ fn link_group_modal<'a>(
                 button_with_tooltip(
                     btn_content.align_x(iced::Alignment::Center),
                     Message::SwitchLinkGroup(pane, None),
-                    Some("Unlink"),
+                    Some(tr("Unlink")),
                     tooltip::Position::Bottom,
                     move |theme, status| style::button::menu_body(theme, status, true),
                 )
@@ -1682,14 +1821,18 @@ fn ticksize_modifier<'a>(
     modifier: Option<modal::stream::Modifier>,
     kind: ModifierKind,
     exchange: Option<exchange::adapter::Exchange>,
+    auto: Option<bool>,
 ) -> Element<'a, Message> {
-    let modifier_modal =
-        Modal::StreamModifier(modal::stream::Modifier::new(kind).with_ticksize_view(
-            price_step,
-            min_ticksize,
-            multiplier,
-            exchange,
-        ));
+    let mut stream_modifier = modal::stream::Modifier::new(kind).with_ticksize_view(
+        price_step,
+        min_ticksize,
+        multiplier,
+        exchange,
+    );
+    if let Some(auto) = auto {
+        stream_modifier = stream_modifier.with_auto_ticksize(auto);
+    }
+    let modifier_modal = Modal::StreamModifier(stream_modifier);
 
     let is_active = modifier.is_some_and(|m| {
         matches!(
@@ -1698,7 +1841,12 @@ fn ticksize_modifier<'a>(
         )
     });
 
-    button(text(multiplier.to_string()).align_y(Alignment::Center))
+    let label = if auto == Some(true) {
+        format!("Auto {multiplier}")
+    } else {
+        multiplier.to_string()
+    };
+    button(text(label).align_y(Alignment::Center))
         .style(move |theme, status| style::button::modifier(theme, status, !is_active))
         .on_press(Message::PaneEvent(id, Event::ShowModal(modifier_modal)))
         .height(widget::PANE_CONTROL_BTN_HEIGHT)
@@ -1723,4 +1871,37 @@ fn basis_modifier<'a>(
         .on_press(Message::PaneEvent(id, Event::ShowModal(modifier_modal)))
         .height(widget::PANE_CONTROL_BTN_HEIGHT)
         .into()
+}
+
+/// A small icon in the pane header; hovering shows each pending fetch with a progress bar.
+fn fetch_indicator<'a>(status: Vec<(String, Option<f32>)>) -> Element<'a, Message> {
+    let rows = status.into_iter().map(|(label, progress)| {
+        let pct = progress.map_or_else(|| "…".to_string(), |p| format!("{:.0}%", p * 100.0));
+        column![
+            row![
+                text(label).size(style::text_size::SMALL),
+                iced::widget::space::horizontal(),
+                text(pct).size(style::text_size::SMALL),
+            ]
+            .spacing(8),
+            // ponytail: unknown progress (single-request fetches) shows an empty bar
+            iced::widget::progress_bar(0.0..=1.0, progress.unwrap_or(0.0))
+                .length(180)
+                .girth(4),
+        ]
+        .spacing(4)
+        .into()
+    });
+
+    tooltip(
+        container(icon_text(Icon::Refresh, 12))
+            .height(widget::PANE_CONTROL_BTN_HEIGHT)
+            .padding(padding::left(4).right(4))
+            .align_y(Alignment::Center),
+        container(column(rows).spacing(8).width(180))
+            .style(style::tooltip)
+            .padding(8),
+        tooltip::Position::Bottom,
+    )
+    .into()
 }

@@ -1,5 +1,5 @@
 pub(super) mod heatmap;
-pub(super) mod kline;
+pub(crate) mod kline;
 pub(super) mod ladder;
 pub(super) mod timesales;
 
@@ -15,6 +15,7 @@ use crate::{
     widget::inspector::InspectorContent,
 };
 use data::chart::kline::indicators::manifest;
+use data::i18n::tr;
 use data::{
     PaneSettingsSnapshot, PaneSettingsTransfer,
     chart::{Basis, kline::OpenInterestSeries},
@@ -37,6 +38,8 @@ use timesales::TimeAndSales;
 pub enum Content {
     #[default]
     Starter,
+    AiAnalysis,
+    Trading(Box<crate::trading::Trader>),
     ShaderHeatmap(HeatmapContent),
     Kline {
         chart: Option<Box<KlineChart>>,
@@ -104,6 +107,11 @@ impl Content {
     pub(super) fn placeholder(kind: ContentKind) -> Self {
         match kind {
             ContentKind::Starter => Content::Starter,
+            ContentKind::AiAnalysis => Content::AiAnalysis,
+            ContentKind::Trading => Content::Trading(Box::new(crate::trading::Trader::new(
+                Default::default(),
+                None,
+            ))),
             ContentKind::CandlestickChart => Content::Kline {
                 chart: None,
                 layout: None,
@@ -185,7 +193,7 @@ impl Content {
             Content::Kline { chart, .. } => Some(chart.as_ref()?.last_maintenance_at()),
             Content::TimeAndSales(panel) => Some(panel.as_ref()?.last_update()),
             Content::Ladder(panel) => Some(panel.as_ref()?.last_update()),
-            Content::Starter => None,
+            Content::Starter | Content::AiAnalysis | Content::Trading(_) => None,
             Content::ShaderHeatmap(HeatmapContent::Active(chart)) => chart.last_tick,
             Content::ShaderHeatmap(HeatmapContent::Parked(_)) => None,
         }
@@ -195,13 +203,16 @@ impl Content {
         match self {
             Content::Kline { .. } => Some(250),
             Content::Ladder(_) | Content::TimeAndSales(_) => Some(100),
-            Content::ShaderHeatmap(_) | Content::Starter => None,
+            Content::ShaderHeatmap(_)
+            | Content::Starter
+            | Content::AiAnalysis
+            | Content::Trading(_) => None,
         }
     }
 
     pub(super) fn invalidate(&mut self, now: Instant) -> Option<ChartAction> {
         match self {
-            Content::Starter => None,
+            Content::Starter | Content::AiAnalysis | Content::Trading(_) => None,
             Content::Kline { chart, .. } => {
                 chart.as_mut().and_then(|chart| chart.invalidate(Some(now)))
             }
@@ -321,6 +332,14 @@ impl Content {
 
     pub fn ingest_live_depth(&mut self, stream: &StreamKind, depth: &Depth, update_t: UnixMs) {
         match self {
+            Self::Kline {
+                chart: Some(chart), ..
+            } => {
+                if chart.base_ticker_info() == stream.ticker_info() {
+                    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    chart.insert_depth(depth, Some(now.saturating_sub(update_t.as_u64())));
+                }
+            }
             Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
                 chart.insert_depth(depth, update_t);
             }
@@ -493,6 +512,8 @@ impl Content {
             Content::TimeAndSales(_) => ContentKind::TimeAndSales,
             Content::Ladder(_) => ContentKind::Ladder,
             Content::Starter => ContentKind::Starter,
+            Content::AiAnalysis => ContentKind::AiAnalysis,
+            Content::Trading(_) => ContentKind::Trading,
             Content::ShaderHeatmap(_) => ContentKind::ShaderHeatmap,
         }
     }
@@ -509,7 +530,7 @@ impl Content {
             Content::Kline { chart, .. } => chart.is_some(),
             Content::TimeAndSales(panel) => panel.is_some(),
             Content::Ladder(panel) => panel.is_some(),
-            Content::Starter => true,
+            Content::Starter | Content::AiAnalysis | Content::Trading(_) => true,
         }
     }
 
@@ -549,8 +570,8 @@ impl Content {
                     row![
                         space::horizontal(),
                         crate::tooltip(
-                            button("Sync all").on_press(Message::SyncKlineSettings(pane)),
-                            Some("Apply configuration to similar panes"),
+                            button(tr("Sync all")).on_press(Message::SyncKlineSettings(pane)),
+                            Some(tr("Apply configuration to similar panes")),
                             iced::widget::tooltip::Position::Left,
                         ),
                     ]
@@ -580,6 +601,8 @@ impl Content {
                 ladder_cfg_view(panel.config).map(move |message| settings_message(pane, message)),
             ),
             Self::Starter
+            | Self::AiAnalysis
+            | Self::Trading(_)
             | Self::Kline { chart: None, .. }
             | Self::TimeAndSales(None)
             | Self::Ladder(None)
@@ -600,6 +623,8 @@ impl PartialEq for Content {
             (self, other),
             (Content::Starter, Content::Starter)
                 | (Content::ShaderHeatmap(_), Content::ShaderHeatmap(_))
+                | (Content::AiAnalysis, Content::AiAnalysis)
+                | (Content::Trading(_), Content::Trading(_))
                 | (Content::Kline { .. }, Content::Kline { .. })
                 | (Content::TimeAndSales(_), Content::TimeAndSales(_))
                 | (Content::Ladder(_), Content::Ladder(_))
