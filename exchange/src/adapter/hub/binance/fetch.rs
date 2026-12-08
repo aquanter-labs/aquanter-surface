@@ -13,7 +13,10 @@ use super::{
 };
 use crate::adapter::Venue;
 use crate::adapter::http::gather_items;
-use crate::adapter::hub::AdapterError;
+use crate::adapter::hub::{
+    AdapterError, HOUR_MS, RawTrade, hour_cache_path, open_hour_start, read_hour_cache,
+    write_hour_cache,
+};
 use crate::adapter::{KlinePage, kline_page_end};
 use csv::ReaderBuilder;
 use serde::Deserialize;
@@ -49,6 +52,8 @@ struct DeOpenInterest {
 
 #[derive(Deserialize, Debug)]
 struct DeTrade {
+    #[serde(rename = "a")]
+    id: u64,
     #[serde(rename = "T")]
     time: u64,
     #[serde(rename = "p", deserialize_with = "de_string_to_number")]
@@ -81,8 +86,11 @@ struct FetchedSpotDepth {
     asks: Vec<DeOrder>,
 }
 
+/// Bypasses the fetch queue and limiter: a resync must not wait behind a long trade
+/// backfill (perp aggTrades cost 20 weight per page and can hold the queue for minutes).
+// ponytail: unmetered, fine for rare resyncs; meter it if snapshots ever get frequent.
 pub(super) async fn fetch_depth_snapshot(
-    hub: &mut HttpHub<BinanceLimiter>,
+    client: &reqwest::Client,
     ticker: Ticker,
 ) -> Result<DepthPayload, AdapterError> {
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
@@ -105,34 +113,20 @@ pub(super) async fn fetch_depth_snapshot(
         depth_limit
     );
 
-    let weight = match market_type {
-        MarketKind::Spot => match depth_limit {
-            ..=100_i32 => 5,
-            101_i32..=500_i32 => 25,
-            501_i32..=1000_i32 => 50,
-            1001_i32..=5000_i32 => 250,
-            _ => {
-                return Err(AdapterError::InvalidRequest(format!(
-                    "Unsupported depth limit for spot market: {depth_limit}"
-                )));
-            }
-        },
-        MarketKind::LinearPerps | MarketKind::InversePerps => match depth_limit {
-            ..100 => 2,
-            100 => 5,
-            500 => 10,
-            1000 => 20,
-            _ => {
-                return Err(AdapterError::InvalidRequest(format!(
-                    "Unsupported depth limit for perps market: {depth_limit}"
-                )));
-            }
-        },
-    };
+    let text = client
+        .get(&url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(AdapterError::from)?
+        .text()
+        .await
+        .map_err(AdapterError::from)?;
 
     match market_type {
         MarketKind::Spot => {
-            let fetched_depth: FetchedSpotDepth = hub.get_json(&url, weight).await?;
+            let fetched_depth: FetchedSpotDepth =
+                serde_json::from_str(&text).map_err(|e| AdapterError::ParseError(e.to_string()))?;
 
             Ok(DepthPayload {
                 last_update_id: fetched_depth.update_id,
@@ -156,7 +150,8 @@ pub(super) async fn fetch_depth_snapshot(
             })
         }
         MarketKind::LinearPerps | MarketKind::InversePerps => {
-            let fetched_depth: FetchedPerpDepth = hub.get_json(&url, weight).await?;
+            let fetched_depth: FetchedPerpDepth =
+                serde_json::from_str(&text).map_err(|e| AdapterError::ParseError(e.to_string()))?;
 
             Ok(DepthPayload {
                 last_update_id: fetched_depth.update_id,
@@ -497,8 +492,7 @@ pub(super) async fn fetch_historical_oi(
             start
         };
 
-        let interval_ms = period.to_milliseconds();
-        let num_intervals = ((end - adjusted_start) / interval_ms).min(500);
+        let num_intervals = crate::adapter::open_interest_limit(adjusted_start, end, period, 500);
 
         url.push_str(&format!(
             "&startTime={adjusted_start}&endTime={end}&limit={num_intervals}"
@@ -521,10 +515,14 @@ pub(super) async fn fetch_historical_oi(
     Ok(open_interest)
 }
 
+/// Every aggTrade in `[from, until)`. Fully closed UTC hours are cached on disk next
+/// to the daily archives, so a restart re-pages only the still-open hour.
 async fn fetch_intraday_trades(
     hub: &mut HttpHub<BinanceLimiter>,
     ticker_info: TickerInfo,
     from: UnixMs,
+    until: UnixMs,
+    cache_dir: Option<&std::path::Path>,
 ) -> Result<Vec<Trade>, AdapterError> {
     let ticker = ticker_info.ticker;
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
@@ -534,11 +532,28 @@ async fn fetch_intraday_trades(
         MarketKind::LinearPerps => (format!("{LINEAR_PERP_DOMAIN}/fapi/v1/aggTrades"), 20),
         MarketKind::InversePerps => (format!("{INVERSE_PERP_DOMAIN}/dapi/v1/aggTrades"), 20),
     };
+    let base_url = format!("{base_url}?symbol={symbol_str}&limit=1000");
 
-    let mut url = format!("{base_url}?symbol={symbol_str}&limit=1000");
-    url.push_str(&format!("&startTime={}", from.as_u64()));
-
-    let de_trades: Vec<DeTrade> = hub.get_json(&url, weight).await?;
+    let until_ms = until.as_u64();
+    let closed_until = open_hour_start();
+    let mut de_trades: Vec<DeTrade> = Vec::new();
+    let mut t = from.as_u64();
+    while t < until_ms {
+        let hour = t / HOUR_MS * HOUR_MS;
+        let Some(dir) = cache_dir.filter(|_| hour + HOUR_MS <= closed_until) else {
+            de_trades.extend(fetch_trade_pages(hub, &base_url, weight, t, until_ms).await?);
+            break;
+        };
+        let end = (hour + HOUR_MS).min(until_ms);
+        let hour_trades =
+            cached_hour_trades(hub, &base_url, weight, dir, &symbol_str, hour).await?;
+        de_trades.extend(
+            hour_trades
+                .into_iter()
+                .filter(|x| x.time >= t && x.time < end),
+        );
+        t = hour + HOUR_MS;
+    }
 
     let qty_norm = QtyNormalization::with_raw_qty_unit(
         volume_size_unit() == SizeUnit::Quote,
@@ -559,6 +574,102 @@ async fn fetch_intraday_trades(
     Ok(trades)
 }
 
+/// Pages aggTrades forward by trade ID so trades that share a millisecond across
+/// page boundaries are not dropped.
+async fn fetch_trade_pages(
+    hub: &mut HttpHub<BinanceLimiter>,
+    base_url: &str,
+    weight: usize,
+    from_ms: u64,
+    until_ms: u64,
+) -> Result<Vec<DeTrade>, AdapterError> {
+    let mut url = format!("{base_url}&startTime={from_ms}");
+    let mut de_trades: Vec<DeTrade> = Vec::new();
+    loop {
+        let page: Vec<DeTrade> = hub.get_json(&url, weight).await?;
+        let Some(from_id) = append_trade_page(&mut de_trades, page, until_ms)? else {
+            break;
+        };
+        url = format!("{base_url}&fromId={from_id}");
+    }
+    Ok(de_trades)
+}
+
+/// One closed UTC hour of raw aggTrades, read from `dir` or fetched and saved there.
+async fn cached_hour_trades(
+    hub: &mut HttpHub<BinanceLimiter>,
+    base_url: &str,
+    weight: usize,
+    dir: &std::path::Path,
+    symbol: &str,
+    hour: u64,
+) -> Result<Vec<DeTrade>, AdapterError> {
+    let path = hour_cache_path(dir, symbol, hour)
+        .ok_or_else(|| AdapterError::ParseError("Invalid timestamp".into()))?;
+    // Cached hours are never paged again, so the trade id is not kept.
+    if let Some(trades) = read_hour_cache(&path) {
+        return Ok(trades
+            .into_iter()
+            .map(|t| DeTrade {
+                id: 0,
+                time: t.time,
+                price: t.price,
+                qty: t.qty,
+                is_sell: t.is_sell,
+            })
+            .collect());
+    }
+    let trades = fetch_trade_pages(hub, base_url, weight, hour, hour + HOUR_MS).await?;
+    let raw = trades
+        .iter()
+        .map(|t| RawTrade {
+            time: t.time,
+            price: t.price,
+            qty: t.qty,
+            is_sell: t.is_sell,
+        })
+        .collect::<Vec<_>>();
+    write_hour_cache(&path, &raw);
+    Ok(trades)
+}
+
+/// Archive directory for one symbol, shared by the daily zips and the hour cache.
+fn aggtrades_subpath(symbol: &str, market_type: MarketKind) -> String {
+    match market_type {
+        MarketKind::Spot => format!("data/spot/daily/aggTrades/{symbol}"),
+        MarketKind::LinearPerps => format!("data/futures/um/daily/aggTrades/{symbol}"),
+        MarketKind::InversePerps => format!("data/futures/cm/daily/aggTrades/{symbol}"),
+    }
+}
+
+/// Appends the part of `page` before `until_ms`; returns the `fromId` of the
+/// next page while the range is not exhausted.
+fn append_trade_page(
+    trades: &mut Vec<DeTrade>,
+    page: Vec<DeTrade>,
+    until_ms: u64,
+) -> Result<Option<u64>, AdapterError> {
+    let (Some(first), Some(last)) = (page.first(), page.last()) else {
+        return Ok(None);
+    };
+    if trades.last().is_some_and(|prev| first.id <= prev.id) {
+        return Err(AdapterError::ParseError(
+            "Trade ID paging did not advance".into(),
+        ));
+    }
+    let next_id = if page.len() == 1000 && last.time < until_ms {
+        Some(
+            last.id
+                .checked_add(1)
+                .ok_or_else(|| AdapterError::ParseError("Trade ID overflow".into()))?,
+        )
+    } else {
+        None
+    };
+    trades.extend(page.into_iter().filter(|trade| trade.time < until_ms));
+    Ok(next_id)
+}
+
 async fn get_hist_trades_with_client(
     client: &reqwest::Client,
     ticker_info: TickerInfo,
@@ -568,11 +679,7 @@ async fn get_hist_trades_with_client(
     let ticker = ticker_info.ticker;
     let (symbol, market_type) = ticker.to_full_symbol_and_type();
 
-    let market_subpath = match market_type {
-        MarketKind::Spot => format!("data/spot/daily/aggTrades/{symbol}"),
-        MarketKind::LinearPerps => format!("data/futures/um/daily/aggTrades/{symbol}"),
-        MarketKind::InversePerps => format!("data/futures/cm/daily/aggTrades/{symbol}"),
-    };
+    let market_subpath = aggtrades_subpath(&symbol, market_type);
 
     let zip_file_name = format!(
         "{}-aggTrades-{}.zip",
@@ -636,8 +743,8 @@ async fn get_hist_trades_with_client(
 
         trades.extend(csv_reader.records().filter_map(|record| {
             record.ok().and_then(|record| {
-                let time = record.get(5)?.parse::<u64>().ok()?;
-                let is_sell = record.get(6)?.parse::<bool>().ok()?;
+                let time = normalize_archive_timestamp(record.get(5)?.parse::<u64>().ok()?);
+                let is_sell = parse_archive_bool(record.get(6)?)?;
                 let price_f64 = record.get(1)?.parse::<f64>().ok()?;
 
                 let price = Price::from_f64(price_f64).round_to_min_tick(ticker_info.min_ticksize);
@@ -656,12 +763,35 @@ async fn get_hist_trades_with_client(
     Ok(trades)
 }
 
+fn normalize_archive_timestamp(timestamp: u64) -> u64 {
+    // Binance Spot archive timestamps use microseconds from 2025 onward.
+    if timestamp > 9_999_999_999_999 {
+        timestamp / 1_000
+    } else {
+        timestamp
+    }
+}
+
+fn parse_archive_bool(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub(super) async fn fetch_trades(
     hub: &mut HttpHub<BinanceLimiter>,
     ticker_info: TickerInfo,
     from_time: UnixMs,
+    until: UnixMs,
     data_path: Option<PathBuf>,
 ) -> Result<Vec<Trade>, AdapterError> {
+    if until <= from_time {
+        return Ok(Vec::new());
+    }
     let Some(data_path) = data_path else {
         return Err(AdapterError::InvalidRequest(
             "Binance trades fetch requires data_path".to_string(),
@@ -676,40 +806,91 @@ pub(super) async fn fetch_trades(
         })?
         .and_utc();
 
-    let from_time_ms = i64::try_from(from_time.as_u64())
+    let from_ms = i64::try_from(from_time.as_u64())
         .map_err(|_| AdapterError::InvalidRequest("Timestamp exceeds i64 range".to_string()))?;
 
-    if from_time_ms >= today_midnight.timestamp_millis() {
-        return fetch_intraday_trades(hub, ticker_info, from_time).await;
+    let (symbol, market_type) = ticker_info.ticker.to_full_symbol_and_type();
+    let cache_dir = data_path.join(aggtrades_subpath(&symbol, market_type));
+    if from_ms >= today_midnight.timestamp_millis() {
+        return fetch_intraday_trades(hub, ticker_info, from_time, until, Some(&cache_dir)).await;
     }
 
-    let from_date = chrono::DateTime::from_timestamp_millis(from_time_ms)
+    // Callers keep a historical range within one UTC day: one archive per call.
+    let from_date = chrono::DateTime::from_timestamp_millis(from_ms)
         .ok_or_else(|| AdapterError::ParseError("Invalid timestamp".into()))?
         .date_naive();
-
     let client = hub.client().clone();
-
-    match get_hist_trades_with_client(&client, ticker_info, from_date, data_path).await {
+    match get_hist_trades_with_client(&client, ticker_info, from_date, data_path.clone()).await {
         Ok(mut trades) => {
-            if let Some(latest_trade) = trades.last().copied() {
-                match fetch_intraday_trades(hub, ticker_info, latest_trade.time).await {
-                    Ok(intraday_trades) => {
-                        trades.extend(intraday_trades);
-                    }
-                    Err(e) => {
-                        log::error!("Failed to fetch intraday trades: {}", e);
-                    }
-                }
-            }
-
+            trades.retain(|trade| trade.time >= from_time && trade.time < until);
+            trades.sort_by_key(|trade| trade.time);
             Ok(trades)
         }
-        Err(e) => {
-            log::warn!(
-                "Historical trades fetch failed: {}, falling back to intraday fetch",
-                e
-            );
-            fetch_intraday_trades(hub, ticker_info, from_time).await
+        Err(error) => {
+            log::warn!("Historical trades fetch failed: {error}, falling back to intraday fetch");
+            fetch_intraday_trades(hub, ticker_info, from_time, until, Some(&cache_dir)).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeTrade, append_trade_page, normalize_archive_timestamp, parse_archive_bool};
+
+    fn trade(id: u64, time: u64) -> DeTrade {
+        DeTrade {
+            id,
+            time,
+            price: 10.0,
+            qty: 1.0,
+            is_sell: false,
+        }
+    }
+
+    #[test]
+    fn full_trade_pages_do_not_skip_the_last_millisecond() {
+        let mut trades = Vec::new();
+        let page = (0..1000).map(|id| trade(id, 42)).collect();
+        assert_eq!(
+            append_trade_page(&mut trades, page, 50).unwrap(),
+            Some(1000)
+        );
+        let page = (1000..2000).map(|id| trade(id, 42)).collect();
+        assert_eq!(
+            append_trade_page(&mut trades, page, 50).unwrap(),
+            Some(2000)
+        );
+        let page = vec![trade(2000, 42), trade(2001, 49), trade(2002, 50)];
+        assert_eq!(append_trade_page(&mut trades, page, 50).unwrap(), None);
+        assert_eq!(trades.len(), 2002);
+        assert_eq!(trades.last().unwrap().id, 2001);
+        assert!(append_trade_page(&mut trades, vec![trade(2001, 49)], 50).is_err());
+    }
+
+    #[test]
+    fn full_trade_page_past_the_range_end_stops_paging() {
+        let mut trades = Vec::new();
+        let page = (0..1000).map(|id| trade(id, 40 + id / 100)).collect();
+        assert_eq!(append_trade_page(&mut trades, page, 45).unwrap(), None);
+        assert_eq!(trades.len(), 500);
+    }
+
+    #[test]
+    fn archive_timestamps_accept_milliseconds_and_microseconds() {
+        assert_eq!(
+            normalize_archive_timestamp(1_785_024_000_771),
+            1_785_024_000_771
+        );
+        assert_eq!(
+            normalize_archive_timestamp(1_785_024_000_771_753),
+            1_785_024_000_771
+        );
+    }
+
+    #[test]
+    fn archive_boole_accept_binance_title_case() {
+        assert_eq!(parse_archive_bool("True"), Some(true));
+        assert_eq!(parse_archive_bool("False"), Some(false));
+        assert_eq!(parse_archive_bool("invalid"), None);
     }
 }

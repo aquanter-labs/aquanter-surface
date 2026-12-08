@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod depth;
+pub mod directory;
 mod error;
 mod serde_util;
 pub mod unit;
@@ -61,12 +62,13 @@ impl std::fmt::Display for Timeframe {
                 Timeframe::H4 => "4h",
                 Timeframe::H12 => "12h",
                 Timeframe::D1 => "1d",
+                Timeframe::Custom(minutes) => return write!(f, "{minutes}m"),
             }
         )
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum Timeframe {
     MS100,
     MS200,
@@ -83,6 +85,7 @@ pub enum Timeframe {
     H4,
     H12,
     D1,
+    Custom(u16),
 }
 
 impl Timeframe {
@@ -122,8 +125,29 @@ impl Timeframe {
             Timeframe::H4 => 240,
             Timeframe::H12 => 720,
             Timeframe::D1 => 1440,
+            Timeframe::Custom(minutes) => minutes,
             _ => panic!("Invalid timeframe: {:?}", self),
         }
+    }
+
+    pub fn from_minutes(minutes: u16) -> Self {
+        match minutes {
+            1 => Timeframe::M1,
+            3 => Timeframe::M3,
+            5 => Timeframe::M5,
+            15 => Timeframe::M15,
+            30 => Timeframe::M30,
+            60 => Timeframe::H1,
+            120 => Timeframe::H2,
+            240 => Timeframe::H4,
+            720 => Timeframe::H12,
+            1440 => Timeframe::D1,
+            _ => Timeframe::Custom(minutes),
+        }
+    }
+
+    pub fn is_custom(self) -> bool {
+        matches!(self, Timeframe::Custom(_))
     }
 
     pub fn to_milliseconds(self) -> u64 {
@@ -173,8 +197,33 @@ impl TryFrom<u64> for Timeframe {
             14_400_000 => Ok(Timeframe::H4),
             43_200_000 => Ok(Timeframe::H12),
             86_400_000 => Ok(Timeframe::D1),
+            _ if value > 0
+                && value.is_multiple_of(60_000)
+                && value / 60_000 <= u64::from(u16::MAX) =>
+            {
+                Ok(Timeframe::from_minutes((value / 60_000) as u16))
+            }
             _ => Err(InvalidTimeframe(value)),
         }
+    }
+}
+
+impl PartialOrd for Timeframe {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Timeframe {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.to_milliseconds()
+            .cmp(&other.to_milliseconds())
+            .then_with(|| match (self, other) {
+                (Timeframe::Custom(left), Timeframe::Custom(right)) => left.cmp(right),
+                (Timeframe::Custom(_), _) => std::cmp::Ordering::Greater,
+                (_, Timeframe::Custom(_)) => std::cmp::Ordering::Less,
+                _ => std::cmp::Ordering::Equal,
+            })
     }
 }
 
@@ -559,6 +608,15 @@ pub struct Trade {
     pub qty: Qty,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Liquidation {
+    pub time: UnixMs,
+    /// Sell means a long position was liquidated; buy means a short was liquidated.
+    pub is_sell: bool,
+    pub price: Price,
+    pub qty: Qty,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kline {
     pub time: UnixMs,
@@ -696,7 +754,7 @@ impl std::fmt::Display for TickMultiplier {
 }
 
 impl TickMultiplier {
-    pub const ALL: [TickMultiplier; 9] = [
+    pub const ALL: [TickMultiplier; 12] = [
         TickMultiplier(1),
         TickMultiplier(2),
         TickMultiplier(5),
@@ -706,6 +764,9 @@ impl TickMultiplier {
         TickMultiplier(100),
         TickMultiplier(200),
         TickMultiplier(500),
+        TickMultiplier(1000),
+        TickMultiplier(2000),
+        TickMultiplier(5000),
     ];
 
     pub fn is_custom(&self) -> bool {
@@ -725,5 +786,46 @@ impl TickMultiplier {
     pub fn multiply_with_min_tick_step(&self, ticker_info: TickerInfo) -> PriceStep {
         let min_step: PriceStep = ticker_info.min_ticksize.into();
         self.multiply_step(min_step)
+    }
+
+    /// Multiplier that lands spot and perp of the same price on one 1-2-5 step.
+    ///
+    /// A flat 25× makes BTC spot (`0.01`) a `$0.25` row and BTC perp (`0.1`) a
+    /// `$2.50` row. This targets about 0.001% of price instead.
+    pub fn matching_price(min_tick: f64, price: f64) -> Self {
+        let min_tick = min_tick.abs().max(1e-12);
+        let price = price.abs().max(min_tick);
+        let target = nice_price_step((price * 1e-5).max(min_tick));
+        let multiplier = (target / min_tick).round().clamp(1.0, 2000.0) as u16;
+        Self(multiplier.max(1))
+    }
+}
+
+fn nice_price_step(value: f64) -> f64 {
+    let exp = value.log10().floor();
+    let base = 10f64.powf(exp);
+    let mantissa = value / base;
+    let nice = if mantissa < 1.5 {
+        1.0
+    } else if mantissa < 3.5 {
+        2.0
+    } else if mantissa < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    nice * base
+}
+
+#[cfg(test)]
+mod tick_multiplier_tests {
+    use super::TickMultiplier;
+
+    #[test]
+    fn btc_spot_and_perp_share_a_price_step() {
+        let price = 100_000.0;
+        let spot = TickMultiplier::matching_price(0.01, price);
+        let perp = TickMultiplier::matching_price(0.1, price);
+        assert_eq!(0.01 * f64::from(spot.0), 0.1 * f64::from(perp.0));
     }
 }

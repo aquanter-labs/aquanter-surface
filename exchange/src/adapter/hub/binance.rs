@@ -106,6 +106,7 @@ type BinanceCommand = super::FetchCommand<BinanceMarketScope>;
 #[derive(Clone)]
 pub struct BinanceHandle {
     request_port: RequestPort<BinanceCommand>,
+    client: reqwest::Client,
     proxy_cfg: Option<crate::proxy::Proxy>,
 }
 
@@ -114,11 +115,12 @@ impl BinanceHandle {
         client: reqwest::Client,
         proxy_cfg: Option<&crate::proxy::Proxy>,
     ) -> Result<Self, AdapterError> {
-        let worker = Worker::new(client)?;
+        let worker = Worker::new(client.clone())?;
         let request_port = super::spawn_fetch_worker(worker);
 
         Ok(Self {
             request_port,
+            client,
             proxy_cfg: proxy_cfg.cloned(),
         })
     }
@@ -185,12 +187,14 @@ impl BinanceHandle {
         &self,
         ticker: TickerInfo,
         from_time: UnixMs,
+        until: UnixMs,
         data_path: Option<PathBuf>,
     ) -> Result<Vec<Trade>, AdapterError> {
         self.request_port
             .request(move |reply| BinanceCommand::Trades {
                 ticker,
                 from_time,
+                until,
                 data_path,
                 reply,
             })
@@ -198,9 +202,7 @@ impl BinanceHandle {
     }
 
     pub async fn fetch_depth_snapshot(&self, ticker: Ticker) -> Result<DepthPayload, AdapterError> {
-        self.request_port
-            .request(move |reply| BinanceCommand::DepthSnapshot { ticker, reply })
-            .await
+        fetch::fetch_depth_snapshot(&self.client, ticker).await
     }
 
     pub fn connect_depth_stream(
@@ -219,6 +221,14 @@ impl BinanceHandle {
         market_type: MarketKind,
     ) -> impl futures::Stream<Item = Event> {
         stream::connect_trade_stream(tickers, market_type, self.proxy_cfg)
+    }
+
+    pub fn connect_liquidation_stream(
+        self,
+        tickers: Vec<TickerInfo>,
+        market_type: MarketKind,
+    ) -> impl futures::Stream<Item = Event> {
+        stream::connect_liquidation_stream(tickers, market_type, self.proxy_cfg)
     }
 
     pub fn connect_kline_stream(
@@ -337,15 +347,16 @@ impl super::FetchCommandHandler<BinanceMarketScope> for Worker {
         ticker: Ticker,
     ) -> futures::future::BoxFuture<'_, Result<DepthPayload, AdapterError>> {
         let market = ticker.market_type();
-        Box::pin(
-            async move { fetch::fetch_depth_snapshot(self.hub_for_market(market), ticker).await },
-        )
+        Box::pin(async move {
+            fetch::fetch_depth_snapshot(self.hub_for_market(market).client(), ticker).await
+        })
     }
 
     fn fetch_trades(
         &mut self,
         ticker_info: TickerInfo,
         from_time: UnixMs,
+        until: UnixMs,
         data_path: Option<PathBuf>,
     ) -> futures::future::BoxFuture<'_, Result<Vec<Trade>, AdapterError>> {
         let market = ticker_info.market_type();
@@ -354,6 +365,7 @@ impl super::FetchCommandHandler<BinanceMarketScope> for Worker {
                 self.hub_for_market(market),
                 ticker_info,
                 from_time,
+                until,
                 data_path,
             )
             .await
