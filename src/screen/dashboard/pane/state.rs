@@ -28,7 +28,7 @@ use crate::{
     notify::Notifications,
     screen::{
         dashboard::pane::{Action, settings},
-        sidebar::tickers_table::TickersTable,
+        tickers_table::TickersTable,
     },
     style::{self, Icon, icon_text},
     theme::ThemeState,
@@ -322,10 +322,8 @@ impl State {
                         .visual_config
                         .clone()
                         .and_then(|cfg| cfg.time_and_sales());
-                    let content = Content::TimeAndSales(Some(Box::new(TimeAndSales::new(
-                        config,
-                        tickers.len(),
-                    ))));
+                    let content =
+                        Content::TimeAndSales(Some(Box::new(TimeAndSales::new(config, &tickers))));
 
                     let streams = tickers
                         .iter()

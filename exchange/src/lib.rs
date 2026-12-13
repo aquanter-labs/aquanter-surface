@@ -378,7 +378,7 @@ impl Ticker {
     }
 
     #[inline]
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         let end = self
             .bytes
             .iter()
@@ -388,7 +388,7 @@ impl Ticker {
     }
 
     #[inline]
-    fn display_as_str(&self) -> &str {
+    pub fn display_as_str(&self) -> &str {
         if self.has_display_symbol {
             let end = self
                 .display_bytes
@@ -435,7 +435,7 @@ impl Ticker {
         format!(
             "{}:{}",
             SerTicker::exchange_to_string(self.exchange),
-            self.as_str()
+            self.display_as_str()
         )
     }
 }
